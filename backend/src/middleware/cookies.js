@@ -2,7 +2,7 @@ import { serialize, parse } from 'cookie';
 
 const COOKIE_OPTIONS = {
   httpOnly: true,
-  secure: process.env.NODE_ENV === 'production',
+  secure: process.env.DISABLE_SECURE_COOKIES !== 'true' && process.env.NODE_ENV !== 'development',
   sameSite: 'lax',
   path: '/',
   maxAge: 7 * 24 * 60 * 60, // 7 days

@@ -505,7 +505,127 @@ function cashReport() {
 <div class="card section"><div class="card-header"><h2 class="card-title">${t('Filters')}</h2></div><div class="card-body"><form id="cashFilter" class="form" style="display:flex;gap:12px;flex-wrap:wrap;align-items:end">${input('reportStartDate', t('From'), 'date', start, '')}${input('reportEndDate', t('To'), 'date', end, '')}</form></div></div>`;
 }
 
-const reportMap = { sales: salesReport, purchases: purchasesReport, stock: stockReport, metalbalances: metalBalancesReport, karigar: karigarReport, customers: customersReport, suppliers: suppliersReport, expenses: expensesReport, pnl: pnlReport, cash: cashReport };
+const reportMap = { sales: salesReport, purchases: purchasesReport, stock: stockReport, metalbalances: metalBalancesReport, karigar: karigarReport, customers: customersReport, suppliers: suppliersReport, expenses: expensesReport, pnl: pnlReport, cash: cashReport, trialbalance: trialBalanceReport, balancesheet: balanceSheetReport, araging: arAgingReport, apaging: apAgingReport };
+
+function trialBalanceReport() {
+  const accounts = (state.accounting?.chartOfAccounts || []).slice();
+  const debitTotal = rnd(accounts.filter(a => a.type === 'asset' || a.type === 'expense').reduce((s, a) => s + num(a.balance), 0));
+  const creditTotal = rnd(accounts.filter(a => a.type === 'liability' || a.type === 'equity' || a.type === 'income').reduce((s, a) => s + num(a.balance), 0));
+  const rows = accounts.map(a => {
+    const isDebit = a.type === 'asset' || a.type === 'expense';
+    return '<tr><td><code class="mono">' + esc(a.code) + '</code></td><td>' + esc(a.name) + '</td><td>' + t(a.type) + '</td><td class="mono align-right ' + (isDebit ? 'text-success' : '') + '">' + (isDebit ? money(num(a.balance)) : '-') + '</td><td class="mono align-right ' + (!isDebit ? 'text-success' : '') + '">' + (!isDebit ? money(num(a.balance)) : '-') + '</td></tr>';
+  }).join('');
+  return `
+<div class="page-header"><div class="page-header-top"><div><h1 class="page-title">${PAGE_TITLES.reports[0]} - ${t('Trial Balance')}</h1><p class="page-subtitle">${t('List of all accounts with debit and credit balances')}</p></div><div class="page-header-actions">
+  <button class="btn btn-champagne" data-report-export-csv="trialbalance">${t('Export CSV')}</button>
+  <button class="btn btn-secondary" data-report-export-pdf="trialbalance">${t('Export PDF')}</button>
+</div></div></div>
+<div class="metric-grid">${card(t('Total Debits'), money(debitTotal))} ${card(t('Total Credits'), money(creditTotal))} ${card(t('Difference'), money(Math.abs(debitTotal - creditTotal)), debitTotal === creditTotal ? 'text-success' : 'text-danger')}</div>
+<div class="card"><div class="card-header"><h2 class="card-title">${t('Trial Balance')}</h2></div><div class="card-body" style="padding:0;max-height:500px;overflow:auto">${rows([t('Code'), t('Account'), t('Type'), t('Debit'), t('Credit')], rows || `<tr><td colspan="5" class="align-center">${t('No accounts defined')}</td></tr>`)}<tr style="border-top:2px solid var(--border-strong)"><td colspan="3"><strong>${t('Totals')}</strong></td><td class="mono align-right"><strong>${money(debitTotal)}</strong></td><td class="mono align-right"><strong>${money(creditTotal)}</strong></td></tr></div></div>`;
+}
+
+function balanceSheetReport() {
+  const accounts = (state.accounting?.chartOfAccounts || []).slice();
+  const assets = accounts.filter(a => a.type === 'asset');
+  const liabilities = accounts.filter(a => a.type === 'liability');
+  const equity = accounts.filter(a => a.type === 'equity');
+  const totalAssets = rnd(assets.reduce((s, a) => s + num(a.balance), 0));
+  const totalLiabilities = rnd(liabilities.reduce((s, a) => s + num(a.balance), 0));
+  const totalEquity = rnd(equity.reduce((s, a) => s + num(a.balance), 0));
+  const totalLiabEquity = rnd(totalLiabilities + totalEquity);
+  const assetRows = assets.map(a => '<tr><td>' + esc(a.code) + '</td><td>' + esc(a.name) + '</td><td class="mono align-right">' + money(num(a.balance)) + '</td></tr>').join('');
+  const liabilityRows = liabilities.map(a => '<tr><td>' + esc(a.code) + '</td><td>' + esc(a.name) + '</td><td class="mono align-right">' + money(num(a.balance)) + '</td></tr>').join('');
+  const equityRows = equity.map(a => '<tr><td>' + esc(a.code) + '</td><td>' + esc(a.name) + '</td><td class="mono align-right">' + money(num(a.balance)) + '</td></tr>').join('');
+  return `
+<div class="page-header"><div class="page-header-top"><div><h1 class="page-title">${PAGE_TITLES.reports[0]} - ${t('Balance Sheet')}</h1><p class="page-subtitle">${t('Assets, liabilities and equity statement')}</p></div><div class="page-header-actions">
+  <button class="btn btn-champagne" data-report-export-csv="balancesheet">${t('Export CSV')}</button>
+  <button class="btn btn-secondary" data-report-export-pdf="balancesheet">${t('Export PDF')}</button>
+</div></div></div>
+<div class="layout">
+  <div>
+    <div class="card section"><div class="card-header"><h2 class="card-title">${t('Assets')}</h2></div><div class="card-body" style="padding:0">${rows([t('Code'), t('Account'), t('Amount')], assetRows || `<tr><td colspan="3" class="align-center">${t('No asset accounts')}</td></tr>`)}<tr style="border-top:2px solid var(--border-strong)"><td colspan="2"><strong>${t('Total Assets')}</strong></td><td class="mono align-right"><strong>${money(totalAssets)}</strong></td></tr></div></div>
+  </div>
+  <div>
+    <div class="card section"><div class="card-header"><h2 class="card-title">${t('Liabilities')}</h2></div><div class="card-body" style="padding:0">${rows([t('Code'), t('Account'), t('Amount')], liabilityRows || `<tr><td colspan="3" class="align-center">${t('No liability accounts')}</td></tr>`)}<tr style="border-top:2px solid var(--border-strong)"><td colspan="2"><strong>${t('Total Liabilities')}</strong></td><td class="mono align-right"><strong>${money(totalLiabilities)}</strong></td></tr></div></div>
+    <div class="card section"><div class="card-header"><h2 class="card-title">${t('Equity')}</h2></div><div class="card-body" style="padding:0">${rows([t('Code'), t('Account'), t('Amount')], equityRows || `<tr><td colspan="3" class="align-center">${t('No equity accounts')}</td></tr>`)}<tr style="border-top:2px solid var(--border-strong)"><td colspan="2"><strong>${t('Total Equity')}</strong></td><td class="mono align-right"><strong>${money(totalEquity)}</strong></td></tr></div></div>
+    <div style="margin-top:12px;padding:12px;background:var(--bg-elevated);border-radius:8px"><strong>${t('Total Liabilities + Equity')}:</strong> <span class="mono align-right">${money(totalLiabEquity)}</span><br><strong>${t('Difference (Assets - Liab - Equity)')}:</strong> <span class="mono align-right ${totalAssets === totalLiabEquity ? 'text-success' : 'text-danger'}">${money(totalAssets - totalLiabEquity)}</span></div>
+  </div>
+</div>`;
+}
+
+function arAgingReport() {
+  const { start, end } = getReportPeriod();
+  const asOf = end || new Date().toISOString().slice(0, 10);
+  const customers = state.customers || [];
+  const buckets = [
+    { label: t('Current (0-30)'), min: 0, max: 30, total: 0, count: 0 },
+    { label: t('31-60 days'), min: 31, max: 60, total: 0, count: 0 },
+    { label: t('61-90 days'), min: 61, max: 90, total: 0, count: 0 },
+    { label: t('90+ days'), min: 91, max: 999999, total: 0, count: 0 }
+  ];
+  const rows = [];
+  let grandTotal = 0;
+  for (const c of customers) {
+    const balance = num(c.balance || 0);
+    if (balance <= 0) continue;
+    grandTotal += balance;
+    const daysOld = Math.max(0, Math.floor((new Date(asOf) - new Date(c.createdAt || asOf)) / (1000 * 60 * 60 * 24)));
+    let bucketIdx = 3;
+    if (daysOld <= 30) bucketIdx = 0;
+    else if (daysOld <= 60) bucketIdx = 1;
+    else if (daysOld <= 90) bucketIdx = 2;
+    buckets[bucketIdx].total += balance;
+    buckets[bucketIdx].count += 1;
+    rows.push({ customer: c.name, phone: c.phone || '-', balance, daysOld, bucket: buckets[bucketIdx].label, id: c.id });
+  }
+  const bucketRows = buckets.map(b => '<tr><td>' + esc(b.label) + '</td><td class="mono align-right">' + b.count + '</td><td class="mono align-right">' + money(b.total) + '</td></tr>').join('');
+  const customerRows = rows.map(r => '<tr><td><strong>' + esc(r.customer) + '</strong></td><td>' + esc(r.phone) + '</td><td class="mono align-right">' + r.daysOld + '</td><td>' + esc(r.bucket) + '</td><td class="mono align-right">' + money(r.balance) + '</td></tr>').join('');
+  return `
+<div class="page-header"><div class="page-header-top"><div><h1 class="page-title">${PAGE_TITLES.reports[0]} - ${t('AR Aging')}</h1><p class="page-subtitle">${t('Accounts receivable aged by days overdue')}</p></div><div class="page-header-actions">
+  <button class="btn btn-champagne" data-report-export-pdf="araging">${t('Export PDF')}</button>
+</div></div></div>
+<div class="metric-grid">${card(t('Total Receivables'), money(grandTotal))}${card(t('Current'), money(buckets[0].total), buckets[0].count + ' accounts')}${card(t('31-60 Days'), money(buckets[1].total), buckets[1].count + ' accounts')}${card(t('61-90 Days'), money(buckets[2].total), buckets[2].count + ' accounts')}${card(t('90+ Days'), money(buckets[3].total), buckets[3].count + ' accounts')}</div>
+<div class="card section"><div class="card-header"><h2 class="card-title">${t('Aging Buckets')}</h2></div><div class="card-body" style="padding:0">${rows([t('Bucket'), t('Accounts'), t('Amount')], bucketRows)}</div></div>
+<div class="card section"><div class="card-header"><h2 class="card-title">${t('Customer Details')}</h2></div><div class="card-body" style="padding:0;max-height:500px;overflow:auto">${rows([t('Customer'), t('Phone'), t('Days Old'), t('Bucket'), t('Balance')], customerRows || `<tr><td colspan="5" class="align-center">${t('No receivables')}</td></tr>`)}</div></div>
+<div class="card section"><div class="card-header"><h2 class="card-title">${t('Filters')}</h2></div><div class="card-body"><form id="arAgingFilter" class="form" style="display:flex;gap:12px;flex-wrap:wrap;align-items:end">${input('reportStartDate', t('From'), 'date', start, '')}${input('reportEndDate', t('To / As Of'), 'date', asOf, '')}</form></div></div>`;
+}
+
+function apAgingReport() {
+  const { start, end } = getReportPeriod();
+  const asOf = end || new Date().toISOString().slice(0, 10);
+  const suppliers = state.suppliers || [];
+  const buckets = [
+    { label: t('Current (0-30)'), min: 0, max: 30, total: 0, count: 0 },
+    { label: t('31-60 days'), min: 31, max: 60, total: 0, count: 0 },
+    { label: t('61-90 days'), min: 61, max: 90, total: 0, count: 0 },
+    { label: t('90+ days'), min: 91, max: 999999, total: 0, count: 0 }
+  ];
+  const rows = [];
+  let grandTotal = 0;
+  for (const s of suppliers) {
+    const balance = num(s.balance || 0);
+    if (balance <= 0) continue;
+    grandTotal += balance;
+    const daysOld = Math.max(0, Math.floor((new Date(asOf) - new Date(s.createdAt || asOf)) / (1000 * 60 * 60 * 24)));
+    let bucketIdx = 3;
+    if (daysOld <= 30) bucketIdx = 0;
+    else if (daysOld <= 60) bucketIdx = 1;
+    else if (daysOld <= 90) bucketIdx = 2;
+    buckets[bucketIdx].total += balance;
+    buckets[bucketIdx].count += 1;
+    rows.push({ supplier: s.name, contact: s.contactPerson || '-', balance, daysOld, bucket: buckets[bucketIdx].label, id: s.id });
+  }
+  const bucketRows = buckets.map(b => '<tr><td>' + esc(b.label) + '</td><td class="mono align-right">' + b.count + '</td><td class="mono align-right">' + money(b.total) + '</td></tr>').join('');
+  const supplierRows = rows.map(r => '<tr><td><strong>' + esc(r.supplier) + '</strong></td><td>' + esc(r.contact) + '</td><td class="mono align-right">' + r.daysOld + '</td><td>' + esc(r.bucket) + '</td><td class="mono align-right">' + money(r.balance) + '</td></tr>').join('');
+  return `
+<div class="page-header"><div class="page-header-top"><div><h1 class="page-title">${PAGE_TITLES.reports[0]} - ${t('AP Aging')}</h1><p class="page-subtitle">${t('Accounts payable aged by days overdue')}</p></div><div class="page-header-actions">
+  <button class="btn btn-champagne" data-report-export-pdf="apaging">${t('Export PDF')}</button>
+</div></div></div>
+<div class="metric-grid">${card(t('Total Payables'), money(grandTotal))}${card(t('Current'), money(buckets[0].total), buckets[0].count + ' accounts')}${card(t('31-60 Days'), money(buckets[1].total), buckets[1].count + ' accounts')}${card(t('61-90 Days'), money(buckets[2].total), buckets[2].count + ' accounts')}${card(t('90+ Days'), money(buckets[3].total), buckets[3].count + ' accounts')}</div>
+<div class="card section"><div class="card-header"><h2 class="card-title">${t('Aging Buckets')}</h2></div><div class="card-body" style="padding:0">${rows([t('Bucket'), t('Accounts'), t('Amount')], bucketRows)}</div></div>
+<div class="card section"><div class="card-header"><h2 class="card-title">${t('Supplier Details')}</h2></div><div class="card-body" style="padding:0;max-height:500px;overflow:auto">${rows([t('Supplier'), t('Contact'), t('Days Old'), t('Bucket'), t('Balance')], supplierRows || `<tr><td colspan="5" class="align-center">${t('No payables')}</td></tr>`)}</div></div>
+<div class="card section"><div class="card-header"><h2 class="card-title">${t('Filters')}</h2></div><div class="card-body"><form id="apAgingFilter" class="form" style="display:flex;gap:12px;flex-wrap:wrap;align-items:end">${input('reportStartDate', t('From'), 'date', start, '')}${input('reportEndDate', t('To / As Of'), 'date', asOf, '')}</form></div></div>`;
+}
 
 export default function reports() {
   const reportType = state.reportType || 'sales';
@@ -536,7 +656,11 @@ export default function reports() {
     {id:'suppliers',title:t('Supplier Balances'),desc:t('Payables to metal suppliers, payment terms')},
     {id:'expenses',title:t('Expenses'),desc:t('Business expenses by category, monthly trend')},
     {id:'pnl',title:t('Profit & Loss'),desc:t('Revenue, COGS, expenses, net profit analysis')},
-    {id:'cash',title:t('Daily Cash Report'),desc:t('Cash inflows/outflows, daily summary, payment methods')}
+    {id:'cash',title:t('Daily Cash Report'),desc:t('Cash inflows/outflows, daily summary, payment methods')},
+    {id:'trialbalance',title:t('Trial Balance'),desc:t('All accounts with debit and credit balances')},
+    {id:'balancesheet',title:t('Balance Sheet'),desc:t('Assets, liabilities and equity statement')},
+    {id:'araging',title:t('AR Aging'),desc:t('Customer receivables aged by days overdue')},
+    {id:'apaging',title:t('AP Aging'),desc:t('Supplier payables aged by days overdue')}
   ].map(r => '<button class="btn btn-secondary" style="height:120px;display:flex;flex-direction:column;justify-content:center;align-items:center;text-align:center;padding:16px" data-report-type="' + r.id + '"><strong style="font-size:1.1rem">' + r.title + '</strong><span class="small muted" style="margin-top:4px">' + r.desc + '</span></button>').join('');
 
   return `

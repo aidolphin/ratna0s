@@ -7,7 +7,7 @@ const fs = require('fs');
 const path = require('path');
 const root = path.join(__dirname, '..');
 const dist = path.join(root, 'dist');
-const files = ['reliability.js', 'icon.svg', 'manifest.webmanifest'];
+const files = ['reliability.js', 'icon.svg', 'manifest.webmanifest', 'sw.js'];
 if (!fs.existsSync(dist)) {
   console.error('dist/ not found — run vite build first');
   process.exit(1);

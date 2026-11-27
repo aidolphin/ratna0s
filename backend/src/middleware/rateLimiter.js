@@ -3,12 +3,16 @@ import RedisStore from 'rate-limit-redis';
 import { getRedisClient, isRedisReady } from '../config/redis.js';
 import { getLimitConfig, getIpLimitConfig } from '../config/rateLimits.js';
 
-function createInMemoryStore() {
+function createInMemoryStore(windowMs) {
   const store = new Map();
   return {
     async increment(key) {
       const now = Date.now();
-      const entry = store.get(key) || { count: 0, resetTime: new Date(now) };
+      const entry = store.get(key);
+      if (!entry || now >= entry.resetTime) {
+        store.set(key, { count: 1, resetTime: new Date(now + windowMs) });
+        return { totalHits: 1, resetTime: new Date(now + windowMs) };
+      }
       entry.count++;
       store.set(key, entry);
       return { totalHits: entry.count, resetTime: entry.resetTime };
@@ -25,7 +29,7 @@ function createInMemoryStore() {
   };
 }
 
-function createStore(prefix) {
+function createStore(prefix, windowMs) {
   if (isRedisReady()) {
     const client = getRedisClient();
     if (client) {
@@ -35,7 +39,7 @@ function createStore(prefix) {
       });
     }
   }
-  return createInMemoryStore();
+  return createInMemoryStore(windowMs);
 }
 
 function createCombinedKeyGenerator(prefix, getAccountId) {
@@ -60,7 +64,7 @@ export function createRateLimiter(options = {}) {
   } = options;
 
   const limitConfig = getLimitConfig(category, endpoint);
-  const store = createStore(`${category}:${endpoint}`);
+  const store = createStore(`${category}:${endpoint}`, limitConfig.windowMs);
 
   let finalKeyGenerator = keyGenerator;
   if (!finalKeyGenerator) {
@@ -105,7 +109,7 @@ export function createIpRateLimiter(options = {}) {
   } = options;
 
   const limitConfig = getIpLimitConfig(category);
-  const store = createStore(`ip:${category}`);
+  const store = createStore(`ip:${category}`, limitConfig.windowMs);
 
   const defaultHandler = (req, res) => {
     const retryAfter = Math.ceil((req.rateLimit?.resetTime ? req.rateLimit.resetTime - Date.now() : limitConfig.windowMs) / 1000);

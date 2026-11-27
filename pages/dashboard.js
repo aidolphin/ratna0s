@@ -76,9 +76,8 @@ function dashHero() {
   return `
 <section class="dash-hero">
   <div class="dash-hero-content">
-    <p class="dash-hero-eyebrow">${esc(PAGE_TITLES.dashboard[0])}</p>
     <h2 class="dash-hero-title">${esc(shop)}</h2>
-    <p class="dash-hero-sub">${esc(today)} · ${esc(PAGE_TITLES.dashboard[1])}</p>
+    <p class="dash-hero-sub">${esc(today)}</p>
     <div class="dash-hero-cta">
       <button class="btn btn-champagne" data-tab="inventory">${icon('plus')}<span>${t('Add Jewellery')}</span></button>
       <button class="btn btn-secondary" data-tab="pos">${icon('cart')}<span>${t('New Sale')}</span></button>
@@ -113,6 +112,75 @@ function dashActions() {
   return `<div class="dash-actions">${actions.map(([tab, ic, label]) =>
     `<button class="dash-action" data-tab="${tab}">${icon(ic)}<span>${t(label)}</span></button>`
   ).join('')}</div>`;
+}
+
+function dashInventoryBreakdown() {
+  const cats = {};
+  state.items.forEach(i => {
+    const key = JEWELRY_CATEGORIES.find(c => c.id === i.category)?.label || i.category || 'Other';
+    cats[key] = (cats[key] || 0) + 1;
+  });
+  const entries = Object.entries(cats).sort((a, b) => b[1] - a[1]);
+  const max = Math.max(1, ...entries.map(e => e[1]));
+  return entries.length ? entries.map(([name, count]) => {
+    const pct = Math.round((count / max) * 100);
+    return `<div class="dash-cat"><div class="dash-cat-head"><span>${esc(t(name))}</span><strong>${count}</strong></div><div class="dash-bar"><span style="width:${pct}%"></span></div></div>`;
+  }).join('') : `<p class="muted">${t('No inventory data yet')}</p>`;
+}
+
+function dashMetalBreakdown() {
+  const balances = getAllMetalBalances();
+  const rows = Object.values(balances).map(b => {
+    const metalValue = b.balance * (b.metal === 'Gold' ? num(state.rates.gold) : num(state.rates.silver));
+    return `<div class="dash-cat"><div class="dash-cat-head"><span>${esc(b.metal)} ${esc(b.purity)}</span><strong>${money(metalValue)}</strong></div><div class="dash-bar"><span style="width:100%"></span></div><div class="small muted" style="margin-top:4px">${rnd(b.balance).toFixed(3)}g · Open: ${rnd(b.opening).toFixed(3)}g</div></div>`;
+  });
+  return rows.length ? rows.join('') : `<p class="muted">${t('No metal data yet')}</p>`;
+}
+
+function dashExpenseBreakdown() {
+  const totals = {};
+  state.expenses.filter(e => e.status !== 'cancelled').forEach(e => {
+    totals[e.category] = (totals[e.category] || 0) + num(e.amount);
+  });
+  const entries = Object.entries(totals).sort((a, b) => b[1] - a[1]).slice(0, 5);
+  const max = Math.max(1, ...entries.map(e => e[1]));
+  return entries.length ? entries.map(([name, val]) => {
+    const pct = Math.round((val / max) * 100);
+    return `<div class="dash-cat"><div class="dash-cat-head"><span>${esc(t(name))}</span><strong>${money(val)}</strong></div><div class="dash-bar"><span style="width:${pct}%"></span></div></div>`;
+  }).join('') : `<p class="muted">${t('No expense data yet')}</p>`;
+}
+
+function dashSupplierSummary() {
+  const totalDue = state.suppliers.reduce((s, sup) => s + num(sup.balance || 0), 0);
+  const topSuppliers = [...state.suppliers].sort((a, b) => num(b.balance || 0) - num(a.balance || 0)).slice(0, 4);
+  const rows = topSuppliers.map(sup => {
+    const bal = num(sup.balance || 0);
+    const max = Math.max(1, ...topSuppliers.map(s => num(s.balance || 0)));
+    const pct = Math.round((bal / max) * 100);
+    return `<div class="dash-cat"><div class="dash-cat-head"><span>${esc(sup.name)}</span><strong>${money(bal)}</strong></div><div class="dash-bar"><span style="width:${pct}%"></span></div></div>`;
+  }).join('');
+  return `<div class="small muted" style="margin-bottom:8px">${t('Outstanding')}: <strong>${money(totalDue)}</strong></div>` + (rows || `<p class="muted">${t('No supplier data yet')}</p>`);
+}
+
+function dashKarigarSummary() {
+  const active = state.karigars.filter(k => k.status === 'active').length;
+  const totalLabour = state.karigars.reduce((s, k) => s + num(k.totalLabourEarned || 0), 0);
+  const topEarners = [...state.karigars].sort((a, b) => num(b.totalLabourEarned || 0) - num(a.totalLabourEarned || 0)).slice(0, 4);
+  const rows = topEarners.map(k => {
+    const earned = num(k.totalLabourEarned || 0);
+    const max = Math.max(1, ...topEarners.map(x => num(x.totalLabourEarned || 0)));
+    const pct = Math.round((earned / max) * 100);
+    return `<div class="dash-cat"><div class="dash-cat-head"><span>${esc(k.name)}</span><strong>${money(earned)}</strong></div><div class="dash-bar"><span style="width:${pct}%"></span></div></div>`;
+  }).join('');
+  return `<div class="small muted" style="margin-bottom:8px">${t('Active')}: <strong>${active}</strong> · ${t('Total Labour')}: <strong>${money(totalLabour)}</strong></div>` + (rows || `<p class="muted">${t('No karigar data yet')}</p>`);
+}
+
+function dashTaxSummary() {
+  const vatLiability = state.tax?.vatLiability || 0;
+  const tdsOutstanding = state.tax?.tdsOutstanding || 0;
+  return `
+    <div class="dash-cat"><div class="dash-cat-head"><span>${t('VAT Liability')}</span><strong>${money(vatLiability)}</strong></div><div class="dash-bar"><span style="width:100%"></span></div></div>
+    <div class="dash-cat"><div class="dash-cat-head"><span>${t('TDS Outstanding')}</span><strong>${money(tdsOutstanding)}</strong></div><div class="dash-bar"><span style="width:100%"></span></div></div>`;
 }
 
 export default function dashboard() {

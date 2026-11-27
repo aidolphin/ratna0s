@@ -5,10 +5,15 @@
   "scripts": {
     "dev": "node src/index.js",
     "start": "node src/index.js",
+    "db:setup": "psql -d $DATABASE_URL -f schema.sql",
+    "migrate": "node -e \"import('dotenv').then(d=>{d.config();return import('./src/config/db.js');}).then(m=>{m.connectDb().then(()=>m.runMigrations().then(()=>m.disconnectDb()))})\"",
+    "db:backup": "node scripts/backup.js",
+    "db:restore": "node scripts/restore.js",
+    "db:seed": "node scripts/seed.js",
     "test": "node --test src/**/*.test.js"
   },
   "dependencies": {
-    "bcryptjs": "^2.4.3",
+    "argon2": "^0.45.2",
     "cors": "^2.8.5",
     "dotenv": "^16.4.5",
     "express": "^4.19.2",
@@ -21,5 +26,8 @@
   },
   "devDependencies": {
     "supertest": "^7.3.2"
+  },
+  "allowScripts": {
+    "argon2@0.45.2": true
   }
 }

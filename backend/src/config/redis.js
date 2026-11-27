@@ -2,6 +2,7 @@ import Redis from 'ioredis';
 
 let redisClient = null;
 let isRedisAvailable = false;
+let redisLoggedUnavailable = false;
 
 export function getRedisClient() {
   if (redisClient) return redisClient;
@@ -9,7 +10,10 @@ export function getRedisClient() {
   const redisUrl = process.env.REDIS_URL || process.env.REDIS_TLS_URL;
 
   if (!redisUrl) {
-    console.warn('Redis URL not configured, rate limiting will use in-memory store (not suitable for multi-instance deployments)');
+    if (!redisLoggedUnavailable) {
+      console.warn('Redis URL not configured, rate limiting will use in-memory store (not suitable for multi-instance deployments)');
+      redisLoggedUnavailable = true;
+    }
     return null;
   }
 
@@ -24,17 +28,24 @@ export function getRedisClient() {
 
     redisClient.on('connect', () => {
       isRedisAvailable = true;
+      redisLoggedUnavailable = false;
       console.log('Redis connected for rate limiting');
     });
 
-    redisClient.on('error', (err) => {
+    redisClient.on('error', () => {
       isRedisAvailable = false;
-      console.error('Redis connection error:', err.message);
+      if (!redisLoggedUnavailable) {
+        redisLoggedUnavailable = true;
+        console.warn('Redis unavailable, rate limiting will use in-memory store');
+      }
     });
 
     redisClient.on('close', () => {
       isRedisAvailable = false;
-      console.warn('Redis connection closed');
+      if (!redisLoggedUnavailable) {
+        redisLoggedUnavailable = true;
+        console.warn('Redis unavailable, rate limiting will use in-memory store');
+      }
     });
 
     return redisClient;
@@ -55,7 +66,10 @@ export async function connectRedis() {
       await client.connect();
       return true;
     } catch (err) {
-      console.error('Failed to connect to Redis:', err.message);
+      if (!redisLoggedUnavailable) {
+        redisLoggedUnavailable = true;
+        console.warn('Redis unavailable, rate limiting will use in-memory store');
+      }
       return false;
     }
   }

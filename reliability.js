@@ -154,7 +154,33 @@
     'settings:user-management': [ROLES.ADMIN],
 
     'audit:read': [ROLES.ADMIN, ROLES.MANAGER, ROLES.ACCOUNTANT],
-    'audit:export': [ROLES.ADMIN, ROLES.MANAGER]
+    'audit:export': [ROLES.ADMIN, ROLES.MANAGER],
+
+    // POS / cash drawer
+    'pos:create': [ROLES.ADMIN, ROLES.MANAGER, ROLES.SALES],
+    'cash_drawer:read': [ROLES.ADMIN, ROLES.MANAGER, ROLES.SALES, ROLES.ACCOUNTANT, ROLES.VIEWER],
+    'cash_drawer:create': [ROLES.ADMIN, ROLES.MANAGER, ROLES.SALES],
+    'cash_drawer:update': [ROLES.ADMIN, ROLES.MANAGER],
+
+    // Multi-branch
+    'branches:read': [ROLES.ADMIN, ROLES.MANAGER, ROLES.ACCOUNTANT, ROLES.VIEWER],
+    'branches:write': [ROLES.ADMIN, ROLES.MANAGER],
+
+    // Stock counting & adjustment
+    'stock_count:read': [ROLES.ADMIN, ROLES.MANAGER, ROLES.ACCOUNTANT, ROLES.VIEWER],
+    'stock_count:write': [ROLES.ADMIN, ROLES.MANAGER],
+    'stock_adjust:write': [ROLES.ADMIN, ROLES.MANAGER],
+
+    // Shop & subscription management (local single-tenant: admin only)
+    'shops:read': [ROLES.ADMIN],
+    'shop:read': [ROLES.ADMIN, ROLES.MANAGER, ROLES.SALES, ROLES.PRODUCTION, ROLES.ACCOUNTANT, ROLES.VIEWER],
+    'shop:update': [ROLES.ADMIN],
+    'subscription:read': [ROLES.ADMIN],
+    'users:manage': [ROLES.ADMIN],
+    'users:read': [ROLES.ADMIN, ROLES.MANAGER],
+    'users:create': [ROLES.ADMIN],
+    'users:update': [ROLES.ADMIN],
+    'users:delete': [ROLES.ADMIN]
   };
 
   const DEFAULT_USERS = [
@@ -647,6 +673,38 @@
     return true;
   }
 
+  // Populate auth state from a backend session (JWT); local map is offline fallback.
+  function applyBackendSession(user, token) {
+    if (!user) return false;
+    authState.currentUser = {
+      id: user.id,
+      username: user.username,
+      name: user.name || user.username,
+      email: user.email || '',
+      role: user.role,
+      active: user.active !== false,
+      lastLogin: user.lastLogin || null,
+    };
+    authState.token = token || authState.token;
+    authState.isAuthenticated = true;
+    authState.permissions = Array.isArray(user.permissions) && user.permissions.length
+      ? user.permissions
+      : getPermissionsForRole(user.role);
+    try { localStorage.setItem('ratnaos-backend-session', '1'); } catch (_) {}
+    getCsrfToken();
+    logAudit('AUTH_LOGIN', `User ${user.username} authenticated via backend as ${user.role}`);
+    return true;
+  }
+
+  function clearBackendSession() {
+    authState.currentUser = null;
+    authState.token = null;
+    authState.isAuthenticated = false;
+    authState.permissions = [];
+    try { sessionStorage.removeItem('ratnaos-session'); } catch (_) {}
+    try { localStorage.removeItem('ratnaos-backend-session'); } catch (_) {}
+  }
+
   function logoutUser() {
     if (authState.currentUser) {
       logAudit('AUTH_LOGOUT', `User ${authState.currentUser.username} logged out`);
@@ -694,8 +752,8 @@
     if (!await verifyPassword(oldPassword, user.passwordHash)) {
       return { success: false, error: 'Current password is incorrect' };
     }
-    if (newPassword.length < 8) {
-      return { success: false, error: 'Password must be at least 8 characters' };
+    if (newPassword.length < 10) {
+      return { success: false, error: 'Password must be at least 10 characters' };
     }
     user.passwordHash = await hashPassword(newPassword);
     user.legacyHash = false;
@@ -1670,6 +1728,12 @@
         getCurrentUser: () => authState.currentUser,
         isAuthenticated: () => authState.isAuthenticated,
         hasPermission,
+        getPermissionsForRole,
+        applyBackendSession,
+        clearBackendSession,
+        roles: Object.values(ROLES),
+        allPermissions: Object.keys(PERMISSIONS),
+        permissionMap: PERMISSIONS,
         hashPassword,
         verifyPassword,
         rateLimitStatus: getRateLimitStatus,

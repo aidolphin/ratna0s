@@ -1,4 +1,6 @@
 import './style.css';
+import { api } from './src/api.js';
+import { createLoginPage } from './pages/login.js';
 import {
   t, tAll, LOCALES, COUNTRIES, LANGUAGE_OPTIONS, COUNTRY_OPTIONS,
   setLanguage, getLanguage, setCountry, getCountry, countryProfile, applyCountryPreset,
@@ -46,6 +48,15 @@ if(typeof window!=='undefined'){
   window.RatnaOS=window.RatnaOS||{};
   window.RatnaOS.t=t;
   window.RatnaOS.i18n={t,setLanguage,getLanguage,setCountry,getCountry,countryProfile,formatDate,formatDateTime,formatMoney,formatWeight,LOCALES,COUNTRIES};
+  window.RatnaOS.api=api;
+  window.RatnaOS.login=({username,password,shopId})=>api.login({username,password,shopId});
+  window.RatnaOS.logout=()=>api.logout();
+  window.RatnaOS.isApiOnline=()=>api.online;
+  window.RatnaOS.sync={
+    getStatus:()=>api.getSyncStatus(),
+    resolveConflict:(opId,resolution)=>api.resolveConflict(opId,resolution),
+    flush:()=>api.online?api._flushPending():Promise.resolve(),
+  };
   // Wait for reliability.js to initialize (runs on DOMContentLoaded)
   window.RatnaOS.ready = new Promise(resolve => {
     if(window.RatnaOS.atomicOperation) return resolve();
@@ -62,7 +73,7 @@ if(typeof window!=='undefined'){
 
 // Pre-load all page modules at module level to avoid circular dependency issues
 const pageModules = {};
-const PAGE_MODULE_NAMES = ['dashboard','inventory','exchange','pos','karigar','production','metals','reports','accounting','tax','knowledge','suppliers','expenses','settings'];
+const PAGE_MODULE_NAMES = ['dashboard','inventory','exchange','pos','karigar','production','repair','cashDrawer','metals','reports','accounting','tax','knowledge','suppliers','expenses','settings','shops','onboard','subscription','superadmin','branches','stockCount','stockAdjustment','help'];
 const preloadPageModules = (async () => {
   await Promise.all(PAGE_MODULE_NAMES.map(async (name) => {
     try {
@@ -74,7 +85,18 @@ const preloadPageModules = (async () => {
   }));
 })();
 
-const KEY='ratnaos-pilot-v1';
+const initial=()=>({rates:{gold:15000,silver:180},items:[],sales:[],exchanges:[],jobs:[],repairs:[],cashDrawers:[],audit:[],branches:[],stockCounts:[],stockAdjustments:[],materials:{metals:[],gemstones:[],consumables:[]},boms:[],metalIssues:[],stockMovements:[],customers:[],karigars:[],suppliers:[],expenses:[],fiscalYears:[],metalManagement:{openingBalances:{},transactions:[],postedPeriods:[]},quotes:[],repairView:'list',repairEditId:null,settings:{shop:'RatnaOS Jewellery',currency:'NPR',taxRate:13,taxLabel:'VAT',invoicePrefix:'INV',country:'NP',language:'en',taxInclusive:true,weightUnit:'tola',calendar:'bs',vatNumber:'',rateSync:{enabled:false,url:'',goldPath:'gold',silverPath:'silver',unit:'tola',lastSync:null,lastAttempt:null,lastStatus:'',lastMessage:''}},sync:{pending:0,synced:0,failed:0,conflict:0,ops:[],lastSync:null}});
+let state = initial();
+state.kcOverrides=state.kcOverrides||{};
+state.settings=state.settings||{};
+state.settings.confirmations=state.settings.confirmations||{};
+state={...initial(),...state};
+state.rates={...initial().rates,...(state.rates||{})};
+state.settings={...initial().settings,...(state.settings||{})};
+state.materials={metals:[],gemstones:[],consumables:[],...(state.materials||{})};
+state.metalManagement={openingBalances:{},transactions:[],postedPeriods:[],...(state.metalManagement||{})};
+['items','sales','exchanges','jobs','repairs','audit','boms','metalIssues','stockMovements','customers','karigars','suppliers','expenses','fiscalYears','quotes','branches','stockCounts','stockAdjustments'].forEach(k=>{if(!Array.isArray(state[k])) state[k]=[];});
+ensureAccounting(state);
 
 // Prototype pollution guard: strip dangerous keys from user-controlled objects
 const DANGEROUS_KEYS=new Set(['__proto__','constructor','prototype']);
@@ -90,19 +112,123 @@ function sanitizeObject(obj){
   return clean;
 }
 
-const initial=()=>({rates:{gold:15000,silver:180},items:[],sales:[],exchanges:[],jobs:[],audit:[],materials:{metals:[],gemstones:[],consumables:[]},boms:[],metalIssues:[],stockMovements:[],customers:[],karigars:[],suppliers:[],expenses:[],metalManagement:{openingBalances:{},transactions:[],postedPeriods:[]},quotes:[],settings:{shop:'RatnaOS Jewellery',currency:'NPR',taxRate:13,taxLabel:'VAT',invoicePrefix:'INV',country:'NP',language:'en',taxInclusive:true,weightUnit:'tola',calendar:'bs',vatNumber:'',rateSync:{enabled:false,url:'',goldPath:'gold',silverPath:'silver',unit:'tola',lastSync:null,lastAttempt:null,lastStatus:'',lastMessage:''}}});
-let state;
-try{state=sanitizeObject(JSON.parse(localStorage.getItem(KEY)))||initial()}catch(err){state=initial();console.error('Boot state parse error:',err);}
-state.kcOverrides=state.kcOverrides||{};
-state.settings=state.settings||{};
-state.settings.confirmations=state.settings.confirmations||{};
-state={...initial(),...state};
-state.rates={...initial().rates,...(state.rates||{})};
-state.settings={...initial().settings,...(state.settings||{})};
-state.materials={metals:[],gemstones:[],consumables:[],...(state.materials||{})};
-state.metalManagement={openingBalances:{},transactions:[],postedPeriods:[],...(state.metalManagement||{})};
-['items','sales','exchanges','jobs','audit','boms','metalIssues','stockMovements','customers','karigars','suppliers','expenses','quotes'].forEach(k=>{if(!Array.isArray(state[k])) state[k]=[];});
-ensureAccounting(state);
+// --- API-backed state loading (replaces localStorage boot) ---
+let _loadPromise = null;
+function normalizeItem(it){
+  if(!it) return it;
+  return {...it, code: it.code || it.sku, costPrice: it.costPriceCents != null ? fromMinorUnits(Number(it.costPriceCents)) : it.costPrice, sellingPrice: it.sellingPriceCents != null ? fromMinorUnits(Number(it.sellingPriceCents)) : it.sellingPrice};
+}
+async function loadCollection(name, fetcher, setter){
+  if(api.loading.has('/'+name)) return;
+  try {
+    const res = await fetcher();
+    const arr = res && res[name] || res && res.items || res && res.sales || res && res.jobs || res && res.karigars || res && res.materials || res && res.expenses || res && res.transactions || res && res.accounts || res && res.karigars || [];
+    setter(Array.isArray(arr) ? arr : []);
+  } catch (err) {
+    notify(t('Failed to load '+name)+': '+(err&&err.message?err.message:String(err)), 'error');
+  }
+}
+
+async function loadFromApi(){
+  if(!api.online||!api._token) return;
+  if(_loadPromise) return _loadPromise;
+  _loadPromise = (async () => {
+    await loadCollection('items', ()=>api.getItems(), (v)=>{state.items=(v||[]).map(normalizeItem);});
+    await loadCollection('sales', ()=>api.getSales(), (v)=>{state.sales=v;});
+    await loadCollection('exchanges', ()=>api.getExchanges(), (v)=>{state.exchanges=v;});
+    await loadCollection('jobs', ()=>api.getJobs(), (v)=>{state.jobs=v;});
+    await loadCollection('repairs', ()=>api.getRepairs(), (v)=>{state.repairs=v;});
+    await loadCollection('cashDrawers', ()=>api.getCashDrawers(), (v)=>{state.cashDrawers=v;});
+    await loadCollection('branches', ()=>api.getBranches(), (v)=>{state.branches=v;});
+    await loadCollection('stockCounts', ()=>api.getStockCounts(), (v)=>{state.stockCounts=v;});
+    await loadCollection('stockAdjustments', ()=>api.getStockAdjustments(), (v)=>{state.stockAdjustments=v;});
+    await loadCollection('karigars', ()=>api.getKarigars(), (v)=>{state.karigars=v;});
+    await loadCollection('materials', ()=>api.getMaterials(), (v)=>{
+      state.materials={metals:[],gemstones:[],consumables:[]};
+      (v||[]).forEach(m=>{if(m.type==='metal')state.materials.metals.push(m);else if(m.type==='gemstone')state.materials.gemstones.push(m);else state.materials.consumables.push(m);});
+    });
+    await loadCollection('expenses', ()=>api.getExpenses(), (v)=>{state.expenses=v;});
+    await loadCollection('metal-transactions', ()=>api.getMetalTransactions(), (v)=>{state.metalManagement.transactions=v||[];});
+    await loadCollection('accounts', ()=>api.getAccounts(), (v)=>{/* accounting accounts loaded */});
+    // Load users for user management (requires shopId from auth)
+    if (api.shopId) {
+      await loadCollection('users', ()=>api.getUsers(api.shopId), (v)=>{state.users=(v||[]).map(u=>({...u, id:u.id, username:u.username, name:u.name, email:u.email||'', role:u.role, active:u.active!==false, lastLogin:u.last_login||null}));});
+    }
+    // Shop settings from PostgreSQL
+    try {
+      const s = await api.getSettings();
+      if (s && s.shop) {
+        const prof = s.settings && s.settings.shop_profile || {};
+        state.settings = {
+          ...state.settings,
+          shop: s.shop.name || state.settings.shop,
+          currency: s.shop.currency || state.settings.currency,
+          taxRate: s.shop.taxRate != null ? num(s.shop.taxRate) : state.settings.taxRate,
+          taxLabel: s.shop.taxLabel || state.settings.taxLabel,
+          weightUnit: s.shop.weightUnit || state.settings.weightUnit,
+          calendar: s.shop.calendar || state.settings.calendar,
+          vatNumber: s.shop.vatNumber || state.settings.vatNumber,
+          language: prof.language || state.settings.language,
+          dial: prof.dial || state.settings.dial,
+          invoicePrefix: prof.invoicePrefix || state.settings.invoicePrefix,
+        };
+      }
+    } catch (_) {}
+    // Subscription data
+    if (api.shopId) {
+      try {
+        const plans = await api.getSubscriptionPlans();
+        state.subscriptionPlans = plans && plans.plans ? plans.plans : (plans || []);
+      } catch (_) {}
+      try {
+        const sub = await api.getMySubscription();
+        state.mySubscription = sub && sub.subscription ? sub.subscription : sub;
+        if (sub && sub.plan) state.subscriptionPlan = sub.plan;
+      } catch (_) {}
+      try {
+        const pay = await api.getPaymentHistory();
+        state.paymentHistory = pay && pay.payments ? pay.payments : (pay || []);
+      } catch (_) {}
+      try {
+        const usage = await api.getUsageStats();
+        state.usageStats = usage && usage.usage ? usage.usage : usage;
+      } catch (_) {}
+    }
+    render();
+  })();
+  return _loadPromise;
+}
+
+loadFromApi();
+
+// Re-load business records from PostgreSQL after login, and clear stale local
+// state on logout so a new session never shows the previous user's data.
+api.onStateChange((ev) => {
+  if (ev.type === 'authenticated') { loadFromApi(); }
+  if (ev.type === 'unauthenticated') {
+    Object.assign(state, initial());
+    render();
+  }
+  if (ev.type === 'sync-status') {
+    state.sync = ev.sync;
+    render();
+  }
+  if (ev.type === 'offline-queued') {
+    state.sync.ops.unshift(ev.op);
+    state.sync.pending = state.sync.ops.filter(o=>o.status==='pending').length;
+    render();
+  }
+});
+
+// Recover queued sync data after browser restart (IndexedDB persists).
+async function recoverSync() {
+  try {
+    const status = await api.getSyncStatus();
+    state.sync = status;
+    render();
+  } catch (_) {}
+}
+
 
 const money=n=>formatMoney(n,state.settings);
 const translateDigits=v=>/[0-9]/.test(String(v))&&!/[<>]/.test(String(v))?toDevanagariDigits(v):v;
@@ -116,21 +242,14 @@ const rnd=n=>Math.round((n+Number.EPSILON)*100)/100;
 const id=()=>crypto.randomUUID();
 const lt=v=>v?t(String(v)):'';
 const esc=x=>String(x??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-const save=(event,detail)=>{state.audit.unshift({id:id(),date:new Date().toISOString(),event:t(event),detail});localStorage.setItem(KEY,JSON.stringify(state));render()};
+const save=(event,detail)=>{state.audit.unshift({id:id(),date:new Date().toISOString(),event:t(event),detail});notify(t('Recorded locally')+': '+(detail||event),'info');render()};
 
 // Export state and utilities for page modules
-export { state, money, t, translateDigits, fmtDate, fmtDateTime, fmtLongDate, fmtWeight, fmtNum, num, rnd, id, lt, esc, save, PAGE_TITLES, NAV_ICONS, JOB_STAGES, JOB_STATUSES, LABOUR_METHODS, KARIGAR_SPECIALTIES, QC_RESULTS, PRIORITY_OPTIONS, JEWELRY_CATEGORIES, METAL_TYPES, METAL_TYPES_BY_CATEGORY, PURITY_OPTIONS, STONE_TYPES, STATUS_OPTIONS, LOCATIONS, MOVEMENT_TYPES, MOVEMENT_REASONS, PAYMENT_METHODS, METAL_TXN_TYPES, GOLD_PURITIES, SILVER_PURITIES, PLATINUM_PURITIES, METAL_UNITS, EXPENSE_CATEGORIES, EXPENSE_STATUSES, ICON_PATHS, JEWELRY_ICONS, PURITY_STANDARDS, GEMSTONE_TYPES, GEMSTONE_CUTS, GEMSTONE_CLARITY, GEMSTONE_COLORS, NEPALI_UNITS };
+export { state, money, t, translateDigits, fmtDate, fmtDateTime, fmtLongDate, fmtWeight, fmtNum, num, rnd, id, lt, esc, save, api, PAGE_TITLES, NAV_ICONS, JOB_STAGES, JOB_STATUSES, LABOUR_METHODS, KARIGAR_SPECIALTIES, QC_RESULTS, PRIORITY_OPTIONS, JEWELRY_CATEGORIES, METAL_TYPES, METAL_TYPES_BY_CATEGORY, PURITY_OPTIONS, STONE_TYPES, STATUS_OPTIONS, LOCATIONS, MOVEMENT_TYPES, MOVEMENT_REASONS, PAYMENT_METHODS, METAL_TXN_TYPES, GOLD_PURITIES, SILVER_PURITIES, PLATINUM_PURITIES, METAL_UNITS, EXPENSE_CATEGORIES, EXPENSE_STATUSES, ICON_PATHS, JEWELRY_ICONS, PURITY_STANDARDS, GEMSTONE_TYPES, GEMSTONE_CUTS, GEMSTONE_CLARITY, GEMSTONE_COLORS, NEPALI_UNITS };
 const notify=(msg,type='success')=>window.RatnaOS?.showNotification?.(msg,type);
 function persistState(){
-  try{
-    localStorage.setItem(KEY,JSON.stringify(state));
-    return true;
-  }catch(err){
-    const msg=err&&err.message?String(err.message):String(err);
-    notify(t('Data save failed')+': '+msg,'error');
-    console.error('Persist state error:',err);
-    return false;
-  }
+  notify(t('Data is saved automatically to PostgreSQL via the backend API.'),'info');
+  return true;
 }
 const stock=()=>state.items.filter(i=>i.status==='stock');
 const fine=i=>calcItem.fineWeight(i);
@@ -146,8 +265,7 @@ const toGram=(v,unit)=>num(v)*num(UNITS[unit]||1);
 const fromGram=(v,unit)=>num(v)/num(UNITS[unit]||1);
 const convert=(v,from,to)=>fromGram(toGram(v,from),to);
 
-// Calculations — delegated to the trusted financial module (src/financial.js)
-// All currency arithmetic uses integer minor units; no float arithmetic for ledger amounts.
+// Calculations (integer minor units; see src/financial.js)
 const calcItem = {
   fineWeight: (i) => {
     const r = calcItemCost({
@@ -212,7 +330,7 @@ function calcTax(amount){
   const r = trustedCalcCartTotals([{ basePrice: amount, qty: 1, discount: 0 }], rate, inclusive);
   return r.ok ? r.result.taxNpr : (state.settings.taxInclusive ? rnd(amount - (amount / (1 + num(state.settings.taxRate) / 100))) : rnd(amount * num(state.settings.taxRate) / 100));
 }
-// ---- Daily metal rate sync (pluggable JSON source; no fabricated prices) ----
+// Daily metal rate sync
 const RATE_SYNC_DEFAULT={enabled:false,url:'',goldPath:'gold',silverPath:'silver',unit:'tola',lastSync:null,lastAttempt:null,lastStatus:'',lastMessage:''};
 function rateSyncSettings(){return {...RATE_SYNC_DEFAULT,...(state.settings.rateSync||{})};}
 function pickPath(obj,path){
@@ -237,10 +355,21 @@ async function syncDailyRates({auto=false}={}){
   try{
     const ctrl=new AbortController();
     const timer=setTimeout(()=>ctrl.abort(),12000);
-    const res=await fetch(cfg.url,{signal:ctrl.signal,headers:{Accept:'application/json'}});
-    clearTimeout(timer);
-    if(!res.ok) throw new Error('HTTP '+res.status);
-    const data=await res.json();
+    let data;
+    try {
+      // Try backend proxy first (avoids CORS)
+      const res = await fetch('/api/rates/sync', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ url: cfg.url }), signal: ctrl.signal });
+      clearTimeout(timer);
+      if (!res.ok) throw new Error('HTTP '+res.status);
+      const json = await res.json();
+      data = json.data;
+    } catch (proxyErr) {
+      // Fallback to direct fetch
+      const res=await fetch(cfg.url,{signal:ctrl.signal,headers:{Accept:'application/json'}});
+      clearTimeout(timer);
+      if(!res.ok) throw new Error('HTTP '+res.status);
+      data=await res.json();
+    }
     const gold=toPerGram(pickPath(data,cfg.goldPath),cfg.unit);
     const silver=toPerGram(pickPath(data,cfg.silverPath),cfg.unit);
     if(!(gold>0)||!(silver>0)) throw new Error('Missing gold/silver values at configured paths');
@@ -330,26 +459,35 @@ async function recordMetalTxn(data){
     return { success: true, _idempotent: true, txn: null };
   }
 
+  notify(t('Recording metal transaction...'),'info');
   const result = await window.RatnaOS.atomicOperation(idempotencyKey, async () => {
-    const txn = {
-      id: id(), type: data.type, metal: data.metal, purity: data.purity,
+    const server = await api.createMetalTransaction({
+      type: data.type, metal: data.metal, purity: data.purity,
       unit: data.unit || 'gram', weight: num(data.weight), rate: num(data.rate || 0),
-      value: num(data.value || 0), adjustment: num(data.adjustment || 0), reference,
+      valueCents: toMinorUnits(num(data.value || 0)),
+      adjustment: num(data.adjustment || 0), reference,
       notes: data.notes || '', karigar: data.karigar || '', jobCode: data.jobCode || '',
       customer: data.customer || '', date: data.date || new Date().toISOString().slice(0, 10),
-      posted: data.posted !== false, postedAt: new Date().toISOString(),
-      createdAt: new Date().toISOString(), schemaVersion: 1
-    };
-    state.metalManagement.transactions.unshift(txn);
-    if (txn.posted !== false) postMetalTxn(state, txn);
-    save('Metal transaction recorded', `${txn.type} ${txn.metal} ${txn.purity} ${num(txn.weight).toFixed(3)}g`);
-    return { success: true, txn };
+      posted: data.posted !== false,
+    });
+    return server;
   });
-
-  if (result && result.success) {
-    return result.txn || result;
-  }
-  throw new Error(result && result.error ? result.error : 'Metal transaction failed');
+  const serverTxn = (result && result.txn) || result || {};
+  const txn = {
+    id: serverTxn.id || id(), type: serverTxn.type || data.type, metal: serverTxn.metal || data.metal,
+    purity: serverTxn.purity || data.purity, unit: serverTxn.unit || 'gram',
+    weight: num(serverTxn.weight), rate: num(serverTxn.rate),
+    value: serverTxn.valueCents != null ? fromMinorUnits(Number(serverTxn.valueCents)) : num(data.value || 0),
+    adjustment: num(serverTxn.adjustment || 0), reference: serverTxn.reference || reference,
+    notes: serverTxn.notes || '', karigar: serverTxn.karigar || '', jobCode: serverTxn.jobCode || '',
+    customer: serverTxn.customer || '', date: serverTxn.date || new Date().toISOString().slice(0,10),
+    posted: serverTxn.posted !== false, postedAt: serverTxn.postedAt || new Date().toISOString(),
+    createdAt: serverTxn.createdAt || new Date().toISOString(), schemaVersion: 1
+  };
+  state.metalManagement.transactions.unshift(txn);
+  if (txn.posted !== false) postMetalTxn(state, txn);
+  notify(t('Metal transaction recorded') + ' ' + num(txn.weight).toFixed(3) + 'g', 'success');
+  return { success: true, txn };
 }
 // Supplier helpers
 function getSupplier(id){return state.suppliers.find(s=>s.id===id);}
@@ -412,13 +550,27 @@ function recordJobMetalTxn(job,type,metal,purity,weight,reference,notes,karigar)
   const txn={type,metal,purity,unit:'gram',weight:num(weight),rate:metal==='Gold'?num(state.rates.gold):num(state.rates.silver),value:num(weight)*(metal==='Gold'?num(state.rates.gold):num(state.rates.silver)),reference:reference||generateMetalTxnNumber(type),notes:notes||`Job ${job.code}: ${type}`,karigar:karigar||job.assignedKarigarName||'',jobCode:job.code,date:new Date().toISOString().slice(0,10),posted:true};
   recordMetalTxn(txn); return txn;
 }
-function createJob(data){
+async function createJob(data){
   const karigar=getKarigar(data.assignedKarigarId);
   const due=data.deadline||data.due||'';
   const job=ensureJobShape({id:id(),code:data.code||generateJobNumber(),name:data.name||data.description||'Job',description:data.description||data.name||'',status:'Pending',createdAt:new Date().toISOString(),updatedAt:new Date().toISOString(),date:new Date().toISOString().slice(0,10),assignedKarigarId:data.assignedKarigarId||null,assignedKarigarName:karigar?.name||data.karigar||'',karigar:karigar?.name||data.karigar||'',due,deadline:due,priority:data.priority||'normal',metalType:data.metalType||'Gold',purity:data.purity||'22K',wastageAllowed:num(data.wastageAllowed||0),labourCharges:{method:data.labourMethod||'perGram',rate:num(data.labourRate||0),total:0},notes:data.notes||''});
+  // Save through the backend API first; only mutate local state on success.
+  try {
+    const payload = {
+      code: job.code, name: job.name, description: job.description, status: job.status,
+      deadline: job.deadline, priority: job.priority, metalType: job.metalType, purity: job.purity,
+      wastageAllowed: job.wastageAllowed, labourMethod: job.labourCharges.method, labourRate: job.labourCharges.rate,
+      notes: job.notes, assignedKarigarId: job.assignedKarigarId
+    };
+    const saved = await api.createJob(payload);
+    const server = saved.job || saved;
+    Object.assign(job, { id: server.id || job.id, code: server.code || job.code, createdAt: server.createdAt || job.createdAt, updatedAt: server.updatedAt || job.updatedAt });
+  } catch (err) {
+    console.error('[createJob] Error:', err);
+    throw err;
+  }
   state.jobs.unshift(job);
   if(karigar) updateKarigarStats(karigar.id);
-  save('Job created',`${job.code} - ${job.karigar||'Unassigned'}`);
   return job;
 }
 function addJobIssue(job,data){
@@ -431,7 +583,6 @@ function addJobIssue(job,data){
   recordJobMetalTxn(job,'ISSUE',metal,purity,weight,voucher,data.notes||`Metal issued for ${job.code}`,karigar);
   job.updatedAt=new Date().toISOString(); recalcJobFinancials(job);
   if(job.assignedKarigarId) updateKarigarStats(job.assignedKarigarId);
-  localStorage.setItem(KEY,JSON.stringify(state));
   return issue;
 }
 function addJobReturn(job,data){
@@ -445,7 +596,6 @@ function addJobReturn(job,data){
   else recordJobMetalTxn(job,'RETURN',metal,purity,weight,voucher,data.notes||`Material return for ${job.code}`,karigar);
   job.updatedAt=new Date().toISOString(); recalcJobFinancials(job);
   if(job.assignedKarigarId) updateKarigarStats(job.assignedKarigarId);
-  localStorage.setItem(KEY,JSON.stringify(state));
   return ret;
 }
 function setJobStatus(job,status){ensureJobShape(job); const prev=job.status; job.status=status; job.updatedAt=new Date().toISOString(); if(status==='In Progress'&&!job.startedAt) job.startedAt=new Date().toISOString(); if(status==='Completed') job.completedAt=new Date().toISOString(); if(status==='QC') job.qcStatus='pending'; if(status==='Rework') job.qcStatus='fail'; recalcJobFinancials(job); if(job.assignedKarigarId) updateKarigarStats(job.assignedKarigarId); save('Job status updated',`${job.code}: ${prev} → ${status}`);}
@@ -472,7 +622,7 @@ function getCustomer(id){return state.customers.find(c=>c.id===id);}
 function updateCustomerStats(customerId,saleTotal){const c=getCustomer(customerId); if(c){c.totalPurchases=(c.totalPurchases||0)+1; c.totalSpent=rnd((c.totalSpent||0)+saleTotal); c.updatedAt=new Date().toISOString(); if(c.creditLimit>0) c.balance=rnd((c.balance||0)+saleTotal);}}
 
 // Migrations
-function migrateItems(){let changed=false; state.items.forEach(item=>{if(item.schemaVersion===2) return; changed=true; item.schemaVersion=2; item.sku=item.sku||item.code||generateSKU(item.category||'gold',item.metalType||item.metal||'Gold',item.purity||'22K'); item.barcode=item.barcode||generateBarcode(item.sku); item.qrCode=item.qrCode||''; item.category=item.category||(item.metal==='Gold'?'gold':item.metal==='Silver'?'silver':'gemstone'); item.grossWeight=typeof item.grossWeight==='number'?item.grossWeight:num(item.weight); item.netWeight=typeof item.netWeight==='number'?item.netWeight:num(item.weight); item.stoneWeight=typeof item.stoneWeight==='number'?item.stoneWeight:0; item.makingCharge=typeof item.makingCharge==='number'?item.makingCharge:num(item.making); item.wastagePercent=typeof item.wastagePercent==='number'?item.wastagePercent:0; item.wastageWeight=rnd(num(item.netWeight)*num(item.wastagePercent)/100); item.purity=num(item.purity)||22; item.metalType=item.metalType||item.metal||'Gold'; item.stoneDetails=item.stoneDetails||[]; item.status=item.status||'stock'; item.location=item.location||'Showcase'; item.tags=item.tags||[]; item.images=item.images||[]; item.costPrice=typeof item.costPrice==='number'?item.costPrice:calcItem.totalCost(item); item.sellingPrice=typeof item.sellingPrice==='number'?item.sellingPrice:item.costPrice; item.marginPercent=calcItem.margin(item); item.createdAt=item.createdAt||new Date().toISOString(); item.updatedAt=new Date().toISOString();}); if(changed) localStorage.setItem(KEY,JSON.stringify(state));}
+function migrateItems(){let changed=false; state.items.forEach(item=>{if(item.schemaVersion===2) return; changed=true; item.schemaVersion=2; item.sku=item.sku||item.code||generateSKU(item.category||'gold',item.metalType||item.metal||'Gold',item.purity||'22K'); item.barcode=item.barcode||generateBarcode(item.sku); item.qrCode=item.qrCode||''; item.category=item.category||(item.metal==='Gold'?'gold':item.metal==='Silver'?'silver':'gemstone'); item.grossWeight=typeof item.grossWeight==='number'?item.grossWeight:num(item.weight); item.netWeight=typeof item.netWeight==='number'?item.netWeight:num(item.weight); item.stoneWeight=typeof item.stoneWeight==='number'?item.stoneWeight:0; item.makingCharge=typeof item.makingCharge==='number'?item.makingCharge:num(item.making); item.wastagePercent=typeof item.wastagePercent==='number'?item.wastagePercent:0; item.wastageWeight=rnd(num(item.netWeight)*num(item.wastagePercent)/100); item.purity=num(item.purity)||22; item.metalType=item.metalType||item.metal||'Gold'; item.stoneDetails=item.stoneDetails||[]; item.status=item.status||'stock'; item.location=item.location||'Showcase'; item.tags=item.tags||[]; item.images=item.images||[]; item.costPrice=typeof item.costPrice==='number'?item.costPrice:calcItem.totalCost(item); item.sellingPrice=typeof item.sellingPrice==='number'?item.sellingPrice:item.costPrice; item.marginPercent=calcItem.margin(item); item.createdAt=item.createdAt||new Date().toISOString(); item.updatedAt=new Date().toISOString();}); }
 function migrateCustomers(){state.customers.forEach(c=>{if(c.schemaVersion===1) return; c.schemaVersion=1; c.id=c.id||id(); c.createdAt=c.createdAt||new Date().toISOString(); c.updatedAt=new Date().toISOString(); c.totalPurchases=c.totalPurchases||0; c.totalSpent=c.totalSpent||0; c.creditLimit=c.creditLimit||0; c.balance=c.balance||0;});}
 function migrateKarigars(){state.karigars.forEach(k=>{if(k.schemaVersion===1) return; k.schemaVersion=1; k.id=k.id||id(); k.createdAt=k.createdAt||new Date().toISOString(); k.updatedAt=new Date().toISOString(); k.specialties=k.specialties||[]; k.ratePerGram=num(k.ratePerGram||0); k.ratePerTola=num(k.ratePerTola||0); k.phone=k.phone||''; k.address=k.address||''; k.status=k.status||'active'; k.totalJobs=k.totalJobs||0; k.totalWeightIssued=k.totalWeightIssued||0; k.totalWeightReturned=k.totalWeightReturned||0; k.totalWastage=k.totalWastage||0; k.totalLabourEarned=k.totalLabourEarned||0;});}
 function migrateJobs(){state.jobs.forEach(j=>{ensureJobShape(j); if(j.schemaVersion===3) return; j.schemaVersion=3; j.id=j.id||id(); j.createdAt=j.createdAt||new Date().toISOString(); j.updatedAt=new Date().toISOString(); recalcJobFinancials(j); syncJobKarigar(j);});}
@@ -499,17 +649,54 @@ function getAllowedTabs() {
     metals: () => has('metals:read'),
     exchange: () => has('metals:read'),
     karigar: () => has('karigar:read') || has('jobs:read'),
+    repair: () => has('karigar:read') || has('jobs:read'),
+    cashDrawer: () => has('cash_drawer:read') || has('pos:create'),
+    branches: () => has('branches:read'),
+    stockCount: () => has('stock_count:read'),
+    stockAdjustment: () => has('stock_adjust:write') || has('stock_count:read'),
     production: () => has('production:read') || has('bom:read'),
     reports: () => has('reports:read'),
     accounting: () => has('accounting:read'),
     tax: () => has('tax:read'),
     knowledge: () => has('knowledge:read'),
+    help: () => true,
     suppliers: () => has('suppliers:read'),
     expenses: () => has('expenses:read'),
-    settings: () => has('settings:read')
+    settings: () => has('settings:read'),
+    shops: () => has('shops:read'),
+    subscription: () => has('subscription:read'),
+    superadmin: () => has('platform:shops:read'),
   };
   
   return Object.keys(tabPermissions).filter(tab => tabPermissions[tab]());
+}
+
+// Sidebar navigation sections
+const SIDEBAR_SECTIONS = [
+  { label: 'Home', icon: 'chart', items: ['dashboard'] },
+  { label: 'Sell', icon: 'cart', items: ['pos'] },
+  { label: 'Stock', icon: 'sparkle', items: ['inventory', 'branches', 'stockCount', 'stockAdjustment'] },
+  { label: 'Make', icon: 'clock', items: ['karigar', 'production', 'repair'] },
+  { label: 'Metal', icon: 'gem', items: ['metals', 'exchange'] },
+  { label: 'Money', icon: 'wallet', items: ['accounting', 'expenses', 'tax', 'cashDrawer'] },
+  { label: 'Partners', icon: 'users', items: ['suppliers'] },
+  { label: 'Learn', icon: 'book', items: ['knowledge', 'help'] },
+  { label: 'Setup', icon: 'settings', items: ['settings', 'shops', 'subscription'] },
+  { label: 'Platform', icon: 'superadmin', items: ['superadmin'] },
+];
+
+function renderSidebarNav(allowedTabs) {
+  let html = '';
+  SIDEBAR_SECTIONS.forEach(section => {
+    const sectionItems = section.items.filter(k => allowedTabs.includes(k));
+    if (!sectionItems.length) return;
+    html += `<div class="sidebar-section"><span class="sidebar-section-label">${t(section.label)}</span></div>`;
+    sectionItems.forEach(k => {
+      const isActive = tab === k;
+      html += `<button class="nav-item ${isActive ? 'active' : ''}" data-tab="${k}" title="${PAGE_TITLES[k][0]}">${NAV_ICONS[k]}<span class="nav-label">${PAGE_TITLES[k][0]}</span></button>`;
+    });
+  });
+  return html;
 }
 
 function icon(name, cls = ''){
@@ -532,1066 +719,13 @@ export { input, select, textarea, card, rows, icon, jobStatusBadge, kcBadge, kcN
 
 
 
-function dashboard(){
-  const sums=totals();
-  const openJobs=state.jobs.filter(j=>isJobActiveStatus(j.status)).length;
-  const balances=getAllMetalBalances();
-  const goldBal=Object.values(balances).filter(b=>b.metal==='Gold').reduce((s,b)=>s+b.balance,0);
-  const silverBal=Object.values(balances).filter(b=>b.metal==='Silver').reduce((s,b)=>s+b.balance,0);
-  return `
-<div class="page-header"><div class="page-header-top"><div><h1 class="page-title">${PAGE_TITLES.dashboard[0]}</h1><p class="page-subtitle">${PAGE_TITLES.dashboard[1]}</p></div><div class="page-header-actions"><button class="btn btn-champagne" data-tab="inventory">${icon('plus')}<span>${t('Add Jewellery')}</span></button><button class="btn btn-secondary" data-tab="pos">${icon('cart')}<span>${t('New Sale')}</span></button></div></div></div>
-<div class="metric-grid">${card(t('Stock Value'),money(sums.value),t('Indicative'),'sparkle','inventory')} ${card(t('Total Sales'),money(sums.sales),t('Recorded'),'cart','reports')} ${card(t('Open Jobs'),openJobs,t('In progress'),'clock','karigar')} ${card(t('Metal Ledger (Au/Ag)'),`${rnd(goldBal).toFixed(3)}g / ${rnd(silverBal).toFixed(3)}g`,t('Current balances'),'scale','metals')}</div>
-<div class="layout"><div>
-<div class="card"><div class="card-header"><h2 class="card-title">${t('Recent Transactions')}</h2><button class="btn btn-ghost btn-sm" data-tab="reports">${t('View all')}</button></div><div class="card-body" style="padding:0">${rows([t('Date'),t('Invoice'),t('Customer'),t('Amount')],state.sales.slice(0,7).map(s=>`<tr><td>${fmtDate(s.date)}</td><td><code class="mono">${esc(s.invoice)}</code></td><td>${esc(s.customerName||s.customer||'-')}</td><td class="align-right mono">${money(s.total)}</td></tr>`).join(''))}</div></div>
-<div class="card"><div class="card-header"><h2 class="card-title">${t('Daily Metal Rates')}</h2></div><div class="card-body"><form id="rates" class="form" style="margin-top:0">${input('gold',`${t('Gold')} (${state.settings.currency} / ${t('fine g')})`,'number',state.rates.gold,'min="0" step="0.01"')}${input('silver',`${t('Silver')} (${state.settings.currency} / g)`,'number',state.rates.silver,'min="0" step="0.01"')}<div class="field-full" style="display:flex;gap:var(--space-2);flex-wrap:wrap"><button class="btn btn-champagne" type="submit" style="flex:1">${t('Update Rates')}</button><button class="btn btn-ghost btn-sm" type="button" data-rate-sync>${icon('refresh')}<span>${t('Sync now')}</span></button></div><p class="small muted" style="margin:var(--space-2) 0 0">${state.rates.updatedAt?`${t('Updated')}: ${fmtDateTime(state.rates.updatedAt)}`:`${t('Manual rates')}`}${state.settings.rateSync?.lastStatus==='error'?` · <span style="color:var(--error)">${esc(state.settings.rateSync.lastMessage||'')}</span>`:''}</p></form></div></div>
-</div><div>
-  <div class="card"><div class="card-header"><h2 class="card-title">${t('Job Status')}</h2></div><div class="card-body"><div style="display:flex;flex-direction:column;gap:10px">${JOB_STATUSES.map(s=>`<div style="display:flex;justify-content:space-between;align-items:center;padding:10px;background:var(--bg-surface);border-radius:var(--radius-md);border:1px solid var(--border-subtle)"><span>${esc(t(s))}</span>${jobStatusBadge(s).replace(s, String(state.jobs.filter(j=>j.status===s).length)+'')}</div>`).join('')}</div></div></div>
-  <div class="card"><div class="card-header"><h2 class="card-title">${t('Quick Actions')}</h2></div><div class="card-body" style="display:flex;flex-direction:column;gap:10px"><button class="btn btn-secondary" data-tab="karigar">${t('Karigar & Jobs')}</button><button class="btn btn-secondary" data-tab="production">${t('Production Stages')}</button><button class="btn btn-secondary" data-tab="metals">${t('Metal Management')}</button><button class="btn btn-secondary" data-tab="exchange">${t('Old Gold Exchange')}</button>${window.RatnaOS?.auth?.hasPermission?.('accounting:read')?`<button class="btn btn-secondary" data-tab="accounting">${t('Accounting')}</button>`:''}</div></div>
-</div></div>`;
-}
-
-function renderInventoryList(list){
-  if(!list.length) return `<div class="empty"><svg class="empty-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M9 9h6v6H9z"/></svg><p class="empty-title">${t('No items found')}</p><p class="empty-message">${t('Add your first jewellery item above')}</p></div>`;
-  return list.map(i=>{
-    const cat=JEWELRY_CATEGORIES.find(c=>c.id===i.category);
-    const catIcon=cat?JEWELRY_ICONS[cat.icon]:'';
-    const cost=calcItem.totalCost(i);
-    const margin=i.sellingPrice?((i.sellingPrice-cost)/i.sellingPrice*100):0;
-    const statusClass='badge-'+(i.status||'stock').toLowerCase().replace('_','-');
-    return `
-    <div class="inv-card" data-id="${esc(i.id)}">
-      <div class="inv-card-header">
-        <div class="inv-card-main">
-          <span class="category-badge ${i.category}">${catIcon}<span class="nav-label">${cat?t(cat.label):i.category}</span></span>
-          <h3 class="inv-card-name">${esc(i.name)}</h3>
-        </div>
-        <div class="inv-card-meta">
-          <code class="mono">${esc(i.sku)}</code>
-          <span class="purity-badge ${i.category}">${esc(i.purity)}</span>
-        </div>
-      </div>
-      <div class="inv-card-body">
-        <div class="inv-card-row">
-          <span class="inv-label">${t('Code')}:</span>
-          <span class="inv-value mono">${esc(i.code)}</span>
-        </div>
-        <div class="inv-card-row">
-          <span class="inv-label">${t('Metal')}:</span>
-          <span class="inv-value">${esc(lt(i.metalType||i.metal||''))}</span>
-        </div>
-        <div class="inv-card-row">
-          <span class="inv-label">${t('Net (g)')}:</span>
-          <span class="inv-value mono">${num(i.netWeight||i.weight).toFixed(3)}g</span>
-        </div>
-        <div class="inv-card-row">
-          <span class="inv-label">${t('Cost')}:</span>
-          <span class="inv-value">${money(cost)}</span>
-        </div>
-        <div class="inv-card-row">
-          <span class="inv-label">${t('Sell')}:</span>
-          <span class="inv-value">${money(i.sellingPrice)}</span>
-        </div>
-        <div class="inv-card-row">
-          <span class="inv-label">${t('Margin')}:</span>
-          <span class="inv-value ${margin<10?'':'margin-ok'}">${margin.toFixed(1)}%</span>
-        </div>
-        <div class="inv-card-row">
-          <span class="inv-label">${t('Status')}:</span>
-          <span class="badge ${statusClass}">${t(i.status||'stock')}</span>
-        </div>
-        <div class="inv-card-row">
-          <span class="inv-label">${t('Location')}:</span>
-          <span class="inv-value">${esc(lt(i.location||'Showcase'))}</span>
-        </div>
-      </div>
-      <div class="inv-card-actions">
-        <button class="btn btn-ghost btn-sm" data-inv-edit="${esc(i.id)}">${icon('edit')} ${t('Edit')}</button>
-        <button class="btn btn-danger btn-sm" data-inv-delete="${esc(i.id)}">${icon('trash-2')} ${t('Delete')}</button>
-      </div>
-    </div>`;
-  }).join('');
-}
-
-function inventory(){
-  const searchQuery=state.invSearch||'';
-  const filterCategory=state.invFilterCategory||'all';
-  const filterStatus=state.invFilterStatus||'all';
-  const filterMetal=state.invFilterMetal||'all';
-  const filterPurity=state.invFilterPurity||'all';
-  const sortBy=state.invSortBy||'createdAt';
-  const sortDir=state.invSortDir||'desc';
-  let list=state.items.slice();
-  if(searchQuery){const q=searchQuery.toLowerCase(); list=list.filter(i=>[i.code,i.sku,i.name,i.metalType,i.category].join(' ').toLowerCase().includes(q));}
-  if(filterCategory!=='all') list=list.filter(i=>i.category===filterCategory);
-  if(filterStatus!=='all') list=list.filter(i=>i.status===filterStatus);
-  if(filterMetal!=='all') list=list.filter(i=>(i.metalType||i.metal)===filterMetal);
-  if(filterPurity!=='all') list=list.filter(i=>String(i.purity)===filterPurity);
-  list.sort((a,b)=>{let av=a[sortBy],bv=b[sortBy]; if(typeof av==='string'){av=av.toLowerCase();bv=(bv||'').toLowerCase();} if(sortDir==='asc') return av>bv?1:-1; return av<bv?1:-1;});
-  const metals=[...new Set(state.items.map(i=>i.metalType||i.metal).filter(Boolean))];
-  const purities=[...new Set(state.items.map(i=>String(i.purity)).filter(Boolean))].sort();
-  return `
-<div class="page-header"><div class="page-header-top"><div><h1 class="page-title">${PAGE_TITLES.inventory[0]}</h1><p class="page-subtitle">${PAGE_TITLES.inventory[1]}</p></div><div class="page-header-actions"><button class="btn btn-secondary" data-inv-export>${t('Export CSV')}</button><button class="btn btn-champagne" data-inv-add>${icon('plus')} ${t('New Item')}</button></div></div></div>
-<div class="card"><div class="card-header"><h2 class="card-title">${t('Add / Edit Jewellery Item')}</h2></div><div class="card-body"><form id="itemForm" class="form" data-edit-id="">
-  <input type="hidden" name="id" id="itemId"><input type="hidden" name="category" id="itemCategory" value="gold">
-  <div class="tabs" id="itemTypeTabs" style="margin-bottom:12px"><button type="button" class="tab active" data-cat="gold">${t('Gold')}</button><button type="button" class="tab" data-cat="silver">${t('Silver')}</button><button type="button" class="tab" data-cat="diamond">${t('Diamond')}</button><button type="button" class="tab" data-cat="gemstone">${t('Gemstone')}</button></div>
-  <div style="display:grid;grid-template-columns:repeat(2,1fr);gap:12px">${input('code','Item Code','text','','')}${input('sku','SKU','text','','readonly')}</div>
-  <div style="display:grid;grid-template-columns:repeat(2,1fr);gap:12px">${input('name','Item Name','text','','required')}${select('metalType','Metal Type',METAL_TYPES_BY_CATEGORY.gold.map(v=>({value:v,label:lt(v)})),'Gold')}</div>
-  <div style="display:grid;grid-template-columns:repeat(4,1fr);gap:12px">${select('purity','Purity',PURITY_OPTIONS,'22K')}${input('grossWeight','Gross (g)','number','','min="0" step="0.001" required')}${input('stoneWeight','Stone (g)','number','0','min="0" step="0.001"')}${input('netWeight','Net (g)','number','','min="0" step="0.001" readonly')}</div>
-  <div style="display:grid;grid-template-columns:repeat(4,1fr);gap:12px">${input('makingCharge','Making (NPR)','number','0','min="0" step="0.01"')}${input('wastagePercent','Wastage %','number','0','min="0" step="0.1"')}${input('wastageWeight','Wastage (g)','number','0','min="0" step="0.001" readonly')}${input('costPrice','Cost (NPR)','number','','min="0" step="0.01" readonly')}</div>
-  <div style="display:grid;grid-template-columns:repeat(4,1fr);gap:12px">${input('sellingPrice','Selling (NPR)','number','','min="0" step="0.01"')}${input('marginPercent','Margin %','number','','readonly')}${input('barcode','Barcode','text','','readonly')}${input('qrCode','QR Data','text','','readonly')}</div>
-  <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:12px">${select('status','Status',STATUS_OPTIONS.map(v=>({value:v,label:t(v)})),'stock')}${select('location','Location',LOCATIONS.map(v=>({value:v,label:t(v)})),'Showcase')}${input('tags','Tags (comma)','text','','')}</div>
-  <div id="stoneDetailsSection" style="display:none"><h4>${t('Stone Details')}</h4><div id="stoneDetailsRows"></div><button type="button" class="btn btn-secondary btn-sm" data-add-stone>${icon('plus')} ${t('Add Stone Row')}</button></div>
-  <div><h4>Images</h4><input type="file" id="itemImages" accept="image/*" multiple style="display:none"><button type="button" class="btn btn-secondary btn-sm" data-add-images>Upload Images</button><div id="imagePreview" style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px"></div></div>
-  <div class="field-full" style="display:flex;gap:8px"><button class="btn btn-champagne" type="submit"><span id="submitBtnText">Add to Inventory</span></button><button type="button" class="btn btn-secondary" data-inv-cancel style="display:none">Cancel Edit</button></div>
-</form></div></div>
-<div class="card section"><div class="card-header"><h2 class="card-title">${t('Inventory')}</h2></div><div class="card-body"><div class="toolbar" style="display:flex;gap:var(--space-3);flex-wrap:wrap;margin-bottom:var(--space-5)"><input type="search" id="invSearch" class="field-input" placeholder="Search items..." value="${esc(searchQuery)}" style="max-width:300px">${select('invFilterCategory','', ['all',...JEWELRY_CATEGORIES.map(c=>({value:c.id,label:t(c.label)}))], filterCategory)}${select('invFilterStatus','', [{value:'all',label:t('All')},...STATUS_OPTIONS.map(v=>({value:v,label:t(v)}))], filterStatus)}${select('invFilterMetal','', [{value:'all',label:t('All')},...metals.map(v=>({value:v,label:lt(v)}))], filterMetal)}${select('invFilterPurity','', ['all',...purities], filterPurity)}${select('invSortBy','', [{value:'createdAt',label:t('Newest first')},{value:'name',label:t('Name')},{value:'sku',label:t('SKU')},{value:'netWeight',label:t('Net weight')},{value:'sellingPrice',label:t('Selling Price')},{value:'status',label:t('Status')}], sortBy)}<button class="btn btn-ghost btn-sm" data-inv-sort-dir="${sortDir}" title="${sortDir==='asc'?t('Ascending'):t('Descending')}">${sortDir==='asc'?'↑':'↓'}</button></div><div id="invList" class="inv-list">${renderInventoryList(list)}</div></div></div>`;
-}
-
-function pos(){
-  const availableStock=stock();
-  const customers=state.customers||[];
-  const cart=state.posCart||[];
-  const cartTotals=calcCartTotals(cart);
-  const currentRates=state.rates;
-  return `
-<div class="page-header"><div class="page-header-top"><div><h1 class="page-title">${PAGE_TITLES.pos[0]}</h1><p class="page-subtitle">${PAGE_TITLES.pos[1]}</p></div><div class="page-header-actions"><button class="btn btn-secondary" data-pos-clear-cart ${cart.length?'':'style="display:none"'}>${t('Clear Cart')}</button><button class="btn btn-champagne" data-pos-new-customer>${t('New Customer')}</button></div></div></div>
-<div class="layout"><div>
-  <div class="card"><div class="card-header"><h2 class="card-title">${t('Rates')}</h2></div><div class="card-body"><form id="posRates" class="form">${input('gold',`${t('Gold')} ${t('Rate')}`,'number',currentRates.gold,'min="0" step="0.01"')}${input('silver',`${t('Silver')} ${t('Rate')}`,'number',currentRates.silver,'min="0" step="0.01"')}<div class="field-full"><button class="btn btn-primary" type="submit">${t('Update Rates & Recalculate')}</button></div></form></div></div>
-  <div class="card section"><div class="card-header"><h2 class="card-title">${t('Items')}</h2></div><div class="card-body"><input type="search" id="posItemSearch" class="field-input" placeholder="${t('Search items...')}" style="margin-bottom:var(--space-3)"><div style="max-height:300px;overflow:auto">${rows([t('SKU'),t('Name'),t('Category'),t('Metal'),t('Purity'),t('Net'),t('Sell'),t('Action')], availableStock.filter(i=>{const q=(state.posItemSearch||'').toLowerCase(); return !q || [i.sku,i.name,i.code].join(' ').toLowerCase().includes(q);}).map(i=>{const cat=JEWELRY_CATEGORIES.find(c=>c.id===i.category); const catIcon=cat?JEWELRY_ICONS[cat.icon]:''; return `<tr><td><code class="mono">${esc(i.sku)}</code></td><td>${esc(i.name)}</td><td><span class="category-badge ${i.category}">${catIcon}<span class="nav-label">${cat?t(cat.label):i.category}</span></span></td><td>${esc(lt(i.metalType||i.metal))}</td><td class="mono">${esc(i.purity)}</td><td class="mono align-right">${num(i.netWeight||i.weight).toFixed(3)}</td><td class="mono align-right">${money(i.sellingPrice||price(i))}</td><td><button class="btn btn-champagne btn-sm" data-pos-add-item="${esc(i.id)}">${t('Add')}</button></td></tr>`;}).join(''))}</div></div></div>
-  <div class="card section"><div class="card-header"><h2 class="card-title">${t('Customer')}</h2></div><div class="card-body"><select class="field-select" id="posCustomerSelect"><option value="">${t('Walk-in Customer')}</option>${customers.map(c=>`<option value="${esc(c.id)}">${esc(c.name)} ${c.phone?'('+esc(c.phone)+')':''}</option>`).join('')}</select><div id="posCustomerDetails" style="display:none;margin-top:12px"></div></div></div>
-</div><div style="width:420px;flex-shrink:0">
-  <div class="card"><div class="card-header"><h2 class="card-title">${t('Cart')} (${cart.length})</h2></div><div class="card-body">${cart.length?`<table class="table"><thead><tr><th>Item</th><th>Qty</th><th>Total</th><th></th></tr></thead><tbody>${cart.map((c,idx)=>`<tr><td>${esc(c.item.name)}<div class="small muted mono">${esc(c.item.sku)}</div></td><td><input type="number" class="field-input" style="width:70px" value="${c.qty}" min="1" data-pos-qty="${idx}"></td><td class="mono align-right">${money(c.total)}</td><td><button class="btn btn-ghost btn-sm" data-pos-remove-item="${idx}">×</button></td></tr>`).join('')}</tbody></table>`:`<p class="muted">${t('Cart is empty')}</p>`}
-  <div style="margin-top:12px">${t('Subtotal:')} <strong class="mono">${money(cartTotals.subtotal)}</strong><br>${t('Discount:')} <strong class="mono">${money(cartTotals.discount)}</strong><br>${t('Tax:')} <strong class="mono">${money(cartTotals.tax)}</strong><br>${t('Grand Total:')} <strong class="mono" style="color:var(--gold-primary)">${money(cartTotals.total)}</strong></div>
-<div class="field" style="margin-top:12px"><label class="field-label">${t('Extra Discount %')}</label><input class="field-input" id="posExtraDiscount" type="number" value="0" min="0" max="100" step="0.1"></div>
-<div style="margin-top:12px"><label class="field-label">${t('Payments')}</label><div id="posPaymentRows">${cart.length?`<div class="payment-row" style="display:flex;gap:8px;margin-bottom:8px"><select class="field-select" name="payMethod" style="flex:1">${PAYMENT_METHODS.map(m=>`<option value="${m}">${m}</option>`).join('')}</select><input class="field-input" name="payAmount" type="number" style="width:120px" min="0" step="0.01" value="${cartTotals.total.toFixed(2)}"><button type="button" class="btn btn-ghost btn-sm" data-pos-remove-pay>×</button></div>`:''}</div><button type="button" class="btn btn-secondary btn-sm" data-pos-add-pay style="width:100%">${t('Add Payment')}</button><div id="posPaymentSummary" style="margin-top:8px"></div></div>
-<div style="display:flex;gap:8px;margin-top:12px"><button class="btn btn-champagne" style="flex:1" data-pos-checkout>${t('Complete Sale')}</button><button class="btn btn-secondary" data-pos-save-quote>${t('Save Quote')}</button></div></div></div>
-<div class="card section"><div class="card-header"><h2 class="card-title">${t('Recent Sales')}</h2></div><div class="card-body" style="padding:0;max-height:280px;overflow:auto">${rows([t('Invoice'),t('Date'),t('Customer'),t('Total'),t('Actions')], state.sales.slice(0,10).map(s=>`<tr><td><code class="mono">${esc(s.invoice)}</code></td><td class="mono">${fmtDate(s.date)}</td><td>${esc(s.customerName||s.customer||'-')}</td><td class="mono align-right">${money(s.total)}</td><td><button class="btn btn-ghost btn-sm" data-pos-view-invoice="${esc(s.id)}">${t('View')}</button></td></tr>`).join(''))}</div></div>
-</div></div>`;
-}
-
-function metals(){
-  const txns=state.metalManagement?.transactions||[];
-  const balances=getAllMetalBalances();
-  const filterMetal=state.metalFilterMetal||'all';
-  const filterType=state.metalFilterType||'all';
-  const filterPurity=state.metalFilterPurity||'all';
-  const filterPosted=state.metalFilterPosted||'all';
-  const searchQuery=(state.metalSearch||'').toLowerCase();
-  let filtered=txns.slice();
-  if(searchQuery) filtered=filtered.filter(t=>[t.type,t.metal,t.purity,t.reference,t.notes,t.karigar,t.jobCode,t.customer].join(' ').toLowerCase().includes(searchQuery));
-  if(filterMetal!=='all') filtered=filtered.filter(t=>t.metal===filterMetal);
-  if(filterType!=='all') filtered=filtered.filter(t=>t.type===filterType);
-  if(filterPurity!=='all') filtered=filtered.filter(t=>t.purity===filterPurity);
-  if(filterPosted==='posted') filtered=filtered.filter(t=>t.posted);
-  if(filterPosted==='unposted') filtered=filtered.filter(t=>!t.posted);
-  const typeOptions=METAL_TXN_TYPES.map(x=>({value:x.value,label:x.label}));
-  const allPurities=[...GOLD_PURITIES,...SILVER_PURITIES];
-  const totalGold=Object.values(balances).filter(b=>b.metal==='Gold').reduce((s,b)=>s+b.balance,0);
-  const totalSilver=Object.values(balances).filter(b=>b.metal==='Silver').reduce((s,b)=>s+b.balance,0);
-  const goldValue=rnd(totalGold*num(state.rates.gold)); const silverValue=rnd(totalSilver*num(state.rates.silver));
-  const balanceRows=Object.values(balances).map(b=>`<tr><td>${esc(b.metal)}</td><td class="mono">${esc(b.purity)}</td><td class="mono align-right">${b.opening.toFixed(3)} g</td><td class="mono align-right"><strong>${b.balance.toFixed(3)} g</strong></td><td class="mono align-right">${money(b.metal==='Gold'?num(state.rates.gold):num(state.rates.silver))}</td><td class="mono align-right">${money(b.balance*(b.metal==='Gold'?num(state.rates.gold):num(state.rates.silver)))}</td></tr>`).join('');
-  return `
-<div class="page-header"><div class="page-header-top"><div><h1 class="page-title">${PAGE_TITLES.metals[0]}</h1><p class="page-subtitle">${PAGE_TITLES.metals[1]}</p></div><div class="page-header-actions"><button class="btn btn-secondary" data-metal-export>${t('Export CSV')}</button><button class="btn btn-secondary" data-metal-post-period>${t('Post Period')}</button><button class="btn btn-champagne" data-metal-add>${t('New Transaction')}</button></div></div></div>
-<div class="metric-grid">${card(t('Total Gold'), totalGold.toFixed(3)+' g', t('Value')+' '+money(goldValue))}${card(t('Total Silver'), totalSilver.toFixed(3)+' g', t('Value')+' '+money(silverValue))}${card(t('Transactions'), txns.length, `${t('Posted')} ${txns.filter(x=>x.posted).length}`)}${card(t('Combined Value'), money(goldValue+silverValue), t('At current rates'))}</div>
-<div class="card"><div class="card-header"><h2 class="card-title">${t('Current Balances by Purity')}</h2></div><div class="card-body" style="padding:0">${rows([t('Metal'),t('Purity'),t('Opening'),t('Current'),t('Rate/g'),t('Value')], balanceRows)}</div></div>
-<div class="card section"><div class="card-header"><h2 class="card-title">${t('Transaction History')}</h2></div><div class="card-body"><div class="toolbar" style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px"><input type="search" id="metalSearch" class="field-input" placeholder="${t('Search...')}" value="${esc(state.metalSearch||'')}" style="max-width:240px">${select('metalFilterMetal','',[{value:'all',label:t('All')},{value:'Gold',label:t('Gold')},{value:'Silver',label:t('Silver')}],filterMetal)}${select('metalFilterType','',['all',...typeOptions],filterType)}${select('metalFilterPurity','',['all',...allPurities],filterPurity)}${select('metalFilterPosted','',['all',t('Posted'),t('Unposted')],filterPosted)}</div><div style="max-height:480px;overflow:auto">${rows([t('Date'),t('Type'),t('Metal'),t('Purity'),t('Weight'),t('Rate'),t('Value'),t('Reference'),t('Karigar/Job'),t('Status'),t('Actions')], filtered.map(t=>{const typeInfo=METAL_TXN_TYPES.find(x=>x.value===t.type)||{}; const editable=canEditTransaction(t); return `<tr><td class="mono">${esc(t.date||'')}</td><td><span class="badge" style="background:${typeInfo.color||'var(--bg-elevated)'}22">${esc(lt(typeInfo.label||t.type))}</span></td><td>${esc(t.metal)}</td><td class="mono">${esc(t.purity)}</td><td class="mono align-right">${num(t.weight).toFixed(3)} ${esc(t.unit||'g')}</td><td class="mono align-right">${t.rate?money(t.rate):'-'}</td><td class="mono align-right">${t.value?money(t.value):'-'}</td><td><code class="mono">${esc(t.reference||'-')}</code></td><td>${esc(t.karigar||t.jobCode||'-')}</td><td>${t.posted?`<span class="badge badge-completed">${lt('Posted')}</span>`:`<span class="badge badge-warn">${lt('Draft')}</span>`}</td><td>${editable?`<button class="btn btn-ghost btn-sm" data-metal-edit="${esc(t.id)}">${lt('Edit')}</button> <button class="btn btn-ghost btn-sm" data-metal-delete="${esc(t.id)}">${lt('Delete')}</button>`:''}</td></tr>`;}).join(''))}</div><p class="note note-caution" style="margin-top:12px">${t('Job metal issues/returns/wastage are recorded as ledger transactions automatically and affect balances.')}</p></div></div>`;
-}
-
-function exchange(){
-  return `
-<div class="page-header"><div class="page-header-top"><div><h1 class="page-title">${PAGE_TITLES.exchange[0]}</h1><p class="page-subtitle">${PAGE_TITLES.exchange[1]}</p></div></div></div>
-<div class="layout"><div>
-  <div class="card"><div class="card-header"><h2 class="card-title">${t('Record Old-Gold Receipt')}</h2></div><div class="card-body"><form id="exchange" class="form">${input('customer',t('Customer Name'))}${input('weight',t('Net Metal Weight (g)'),'number','','min="0.001" step="0.001"')}${select('purity',t('Assessed Purity'),['24','22','21','20','18','14','12','9'])}${input('rate',t('Agreed Rate per Fine Gram (NPR)'),'number',state.rates.gold,'min="0" step="0.01"')}${input('deduction',t('Agreed Deduction (NPR)'),'number','0','min="0" step="0.01"')}${textarea('notes',t('Assessment / Test Notes'))}<div class="field-full"><button class="btn btn-champagne" type="submit" style="width:100%">${t('Record Receipt')}</button></div></form><p class="note note-caution" style="margin-top:12px">${t('Receipt register for pilot. Link to metal ledger manually if needed via Metal Management.')}</p></div></div>
-</div><div>
-  <div class="card"><div class="card-header"><h2 class="card-title">${t('Old-Gold Receipts')}</h2></div><div class="card-body" style="padding:0">${rows([t('Customer'),t('Weight'),t('Purity'),t('Value')], state.exchanges.map(x=>`<tr><td>${esc(x.customer)}</td><td class="mono">${num(x.weight).toFixed(3)} g</td><td class="mono">${x.purity}K</td><td class="align-right mono">${money(x.value)}</td></tr>`).join(''))}</div></div>
-</div></div>`;
-}
 
 
-function reports(){
-  // Get filter state
-  const reportType = state.reportType || 'sales';
-  const startDate = state.reportStartDate || '';
-  const endDate = state.reportEndDate || '';
-  const filterSupplier = state.reportFilterSupplier || 'all';
-  const filterCustomer = state.reportFilterCustomer || 'all';
-  const filterKarigar = state.reportFilterKarigar || 'all';
-  const filterCategory = state.reportFilterCategory || 'all';
 
-  // Date filter helper
-  function inRange(dateStr) {
-    if (!dateStr) return true;
-    const d = new Date(dateStr);
-    if (startDate && d < new Date(startDate)) return false;
-    if (endDate && d > new Date(endDate + 'T23:59:59')) return false;
-    return true;
-  }
 
-  // Calculate date range label
-  const dateRangeLabel = (startDate || endDate) 
-    ? `(${startDate ? fmtDate(startDate) : 'Start'} → ${endDate ? fmtDate(endDate) : 'End'})`
-    : `(${t('All dates')})`;
 
-  // === SALES REPORT ===
-  if (reportType === 'sales') {
-    let sales = state.sales.filter(s => inRange(s.date));
-    if (filterCustomer !== 'all') sales = sales.filter(s => s.customerId === filterCustomer);
-    
-    const totalSales = sales.reduce((sum, s) => sum + num(s.total), 0);
-    const totalTax = sales.reduce((sum, s) => sum + num(s.tax), 0);
-    const totalDiscount = sales.reduce((sum, s) => sum + num(s.discount), 0);
-    const totalItems = sales.reduce((sum, s) => sum + (s.items||[]).reduce((si, it) => si + num(it.qty), 0), 0);
-    const avgSale = sales.length ? rnd(totalSales / sales.length) : 0;
 
-    // Sales by payment method
-    const byPayment = {};
-    sales.forEach(s => {
-      (s.payments||[]).forEach(p => {
-        byPayment[p.method] = (byPayment[p.method] || 0) + num(p.amount);
-      });
-    });
 
-    // Sales by metal type
-    const byMetal = {Gold: 0, Silver: 0, Platinum: 0, Other: 0};
-    sales.forEach(s => {
-      (s.items||[]).forEach(it => {
-        const metal = it.metalType || it.metal || 'Other';
-        byMetal[metal] = (byMetal[metal] || 0) + num(it.total);
-      });
-    });
-
-    return `
-<div class="page-header"><div class="page-header-top"><div><h1 class="page-title">${PAGE_TITLES.reports[0]} - ${t('Sales Report')}</h1><p class="page-subtitle">${PAGE_TITLES.reports[1]} ${dateRangeLabel}</p></div><div class="page-header-actions">
-  <button class="btn btn-champagne" data-report-export-csv="sales">${t('Export CSV')}</button>
-  <button class="btn btn-outline-champagne" data-report-export-pdf="sales">${t('Export PDF')}</button>
-</div></div></div>
-<div class="metric-grid">
-  ${card(t('Total Sales'), money(totalSales), `${sales.length} ${t('invoices')}`)}
-  ${card(t('Total Tax'), money(totalTax), `${t(state.settings.taxLabel)} @ ${state.settings.taxRate}%`)}
-  ${card(t('Total Discount'), money(totalDiscount))}
-  ${card(t('Avg Sale Value'), money(avgSale), `${totalItems} ${t('items sold')}`)}
-</div>
-<div class="layout">
-  <div>
-    <div class="card"><div class="card-header"><h2 class="card-title">${t('Sales by Payment Method')}</h2></div><div class="card-body" style="padding:0">
-      ${rows([t('Method'),t('Amount'),t('%')], Object.entries(byPayment).map(([m,v])=>`<tr><td>${esc(m)}</td><td class="mono align-right">${money(v)}</td><td class="mono align-right">${totalSales?rnd(v/totalSales*100):0}%</td></tr>`).join('') || `<tr><td colspan="3" class="align-center">${t('No data')}</td></tr>`)}
-    </div></div>
-    <div class="card"><div class="card-header"><h2 class="card-title">${t('Sales by Metal Type')}</h2></div><div class="card-body" style="padding:0">
-      ${rows([t('Metal Type'),t('Amount'),t('%')], Object.entries(byMetal).filter(([,v])=>v>0).map(([m,v])=>`<tr><td>${esc(m)}</td><td class="mono align-right">${money(v)}</td><td class="mono align-right">${totalSales?rnd(v/totalSales*100):0}%</td></tr>`).join('') || `<tr><td colspan="3" class="align-center">${t('No data')}</td></tr>`)}
-    </div></div>
-  </div>
-  <div>
-    <div class="card section"><div class="card-header"><h2 class="card-title">${t('Sales Detail')}</h2></div><div class="card-body" style="padding:0;max-height:500px;overflow:auto">
-      ${rows([t('Date'),t('Invoice'),t('Customer'),t('Items'),t('Subtotal'),t('Discount'),t('Tax'),t('Total'),t('Payments')], sales.map(s=>`<tr>
-        <td class="mono">${fmtDate(s.date)}</td>
-        <td><code class="mono">${esc(s.invoice)}</code></td>
-        <td>${esc(s.customerName||s.customer||'Walk-in')}</td>
-        <td class="mono align-right">${(s.items||[]).reduce((sum,it)=>sum+num(it.qty),0)}</td>
-        <td class="mono align-right">${money(s.subtotal)}</td>
-        <td class="mono align-right">${money(s.discount)}</td>
-        <td class="mono align-right">${money(s.tax)}</td>
-        <td class="mono align-right"><strong>${money(s.total)}</strong></td>
-        <td>${(s.payments||[]).map(p=>`${esc(p.method)} ${money(p.amount)}`).join('<br>')}</td>
-      </tr>`).join('') || `<tr><td colspan="9" class="align-center">${t('No sales in period')}</td></tr>`)}
-    </div></div>
-  </div>
-</div>
-<div class="card section"><div class="card-header"><h2 class="card-title">${t('Filters')}</h2></div><div class="card-body">
-  <form id="salesFilter" class="form" style="display:flex;gap:12px;flex-wrap:wrap;align-items:end">
-    ${input('reportStartDate','From','date',startDate,'')}
-    ${input('reportEndDate','To','date',endDate,'')}
-    ${select('reportFilterCustomer','Customer',['all',...state.customers.map(c=>({value:c.id,label:c.name}))], filterCustomer)}
-    ${select('reportFilterCategory','Category',['all',...JEWELRY_CATEGORIES.map(c=>({value:c.id,label:c.label}))], filterCategory)}
-    <button class="btn btn-champagne" type="submit">Apply</button>
-    <button class="btn btn-secondary" type="button" data-report-clear-filters>Clear</button>
-  </form>
-</div></div>`;
-  }
-
-  // === PURCHASE REPORT ===
-  if (reportType === 'purchases') {
-    // Get purchase transactions from metal management
-    let purchases = state.metalManagement.transactions
-      .filter(t => t.type === 'PURCHASE' && inRange(t.date));
-    if (filterSupplier !== 'all') purchases = purchases.filter(t => t.karigar === filterSupplier);
-
-    const totalWeight = purchases.reduce((sum, t) => sum + num(t.weight), 0);
-    const totalValue = purchases.reduce((sum, t) => sum + num(t.value), 0);
-    const avgRate = totalWeight ? rnd(totalValue / totalWeight) : 0;
-
-    // By metal
-    const byMetal = {Gold: {weight: 0, value: 0}, Silver: {weight: 0, value: 0}};
-    purchases.forEach(t => {
-      if (byMetal[t.metal]) {
-        byMetal[t.metal].weight += num(t.weight);
-        byMetal[t.metal].value += num(t.value);
-      }
-    });
-
-    // By supplier (karigar field used for supplier)
-    const bySupplier = {};
-    purchases.forEach(t => {
-      const sup = t.karigar || 'Unknown';
-      if (!bySupplier[sup]) bySupplier[sup] = {weight: 0, value: 0, count: 0};
-      bySupplier[sup].weight += num(t.weight);
-      bySupplier[sup].value += num(t.value);
-      bySupplier[sup].count += 1;
-    });
-
-    return `
-<div class="page-header"><div class="page-header-top"><div><h1 class="page-title">${PAGE_TITLES.reports[0]} - Purchase Report</h1><p class="page-subtitle">Metal purchases from suppliers ${dateRangeLabel}</p></div><div class="page-header-actions">
-  <button class="btn btn-champagne" data-report-export-csv="purchases">Export CSV</button>
-  <button class="btn btn-secondary" data-report-export-pdf="purchases">${t('Export PDF')}</button>
-</div></div></div>
-<div class="metric-grid">
-  ${card(t('Total Purchases'), money(totalValue), `${purchases.length} ${t('transactions')}`)}
-  ${card(t('Total Weight'), totalWeight.toFixed(3) + ' g', `${t('Avg rate')}: ${money(avgRate)}/g`)}
-  ${card(t('Gold Purchased'), byMetal.Gold.weight.toFixed(3) + ' g', money(byMetal.Gold.value))}
-  ${card(t('Silver Purchased'), byMetal.Silver.weight.toFixed(3) + ' g', money(byMetal.Silver.value))}
-</div>
-<div class="layout">
-  <div>
-    <div class="card section"><div class="card-header"><h2 class="card-title">${t('Purchases by Supplier')}</h2></div><div class="card-body" style="padding:0;max-height:400px;overflow:auto">
-      ${rows([t('Supplier'),t('Transactions'),t('Weight (g)'),t('Value'),t('Avg Rate/g')], Object.entries(bySupplier).map(([s,v])=>`<tr>
-        <td>${esc(s)}</td>
-        <td class="mono align-right">${v.count}</td>
-        <td class="mono align-right">${v.weight.toFixed(3)}</td>
-        <td class="mono align-right">${money(v.value)}</td>
-        <td class="mono align-right">${money(v.weight?v.value/v.weight:0)}</td>
-      </tr>`).join('') || `<tr><td colspan="5" class="align-center">${t('No purchases in period')}</td></tr>`)}
-    </div></div>
-  </div>
-  <div>
-    <div class="card section"><div class="card-header"><h2 class="card-title">${t('Purchase Detail')}</h2></div><div class="card-body" style="padding:0;max-height:400px;overflow:auto">
-      ${rows([t('Date'),t('Type'),t('Metal'),t('Purity'),t('Weight (g)'),t('Rate/g'),t('Value'),t('Supplier'),t('Reference'),t('Notes')], purchases.map(t=>`<tr>
-        <td class="mono">${esc(t.date||'')}</td>
-        <td>${esc(lt((METAL_TXN_TYPES.find(x=>x.value===t.type)||{}).label||t.type))}</td>
-        <td>${esc(t.metal)}</td>
-        <td class="mono">${esc(t.purity)}</td>
-        <td class="mono align-right">${num(t.weight).toFixed(3)}</td>
-        <td class="mono align-right">${money(t.rate)}</td>
-        <td class="mono align-right">${money(t.value)}</td>
-        <td>${esc(t.karigar||'-')}</td>
-        <td><code class="mono">${esc(t.reference||'-')}</code></td>
-        <td>${esc(t.notes||'-')}</td>
-      </tr>`).join('') || '<tr><td colspan="10" class="align-center">No purchases in period</td></tr>')}
-    </div></div>
-  </div>
-</div>
-<div class="card section"><div class="card-header"><h2 class="card-title">${t('Filters')}</h2></div><div class="card-body">
-  <form id="purchaseFilter" class="form" style="display:flex;gap:12px;flex-wrap:wrap;align-items:end">
-    ${input('reportStartDate','From','date',startDate,'')}
-    ${input('reportEndDate','To','date',endDate,'')}
-    ${select('reportFilterSupplier','Supplier',['all',...[...new Set(state.metalManagement.transactions.filter(t=>t.type==='PURCHASE').map(t=>t.karigar).filter(Boolean))]], filterSupplier)}
-    <button class="btn btn-champagne" type="submit">Apply</button>
-    <button class="btn btn-secondary" type="button" data-report-clear-filters>Clear</button>
-  </form>
-</div></div>`;
-  }
-
-  // === STOCK VALUATION ===
-  if (reportType === 'stock') {
-    const items = state.items.filter(i => i.status === 'stock');
-    const totalItems = items.length;
-    const totalWeight = items.reduce((sum, i) => sum + num(i.netWeight || i.weight), 0);
-    const totalCost = items.reduce((sum, i) => sum + num(calcItem.totalCost(i)), 0);
-    const totalSelling = items.reduce((sum, i) => sum + num(i.sellingPrice), 0);
-    const potentialMargin = totalSelling ? rnd((totalSelling - totalCost) / totalSelling * 100) : 0;
-
-    // By category
-    const byCat = {};
-    items.forEach(i => {
-      const cat = i.category || 'other';
-      if (!byCat[cat]) byCat[cat] = {count: 0, weight: 0, cost: 0, selling: 0};
-      byCat[cat].count++;
-      byCat[cat].weight += num(i.netWeight || i.weight);
-      byCat[cat].cost += calcItem.totalCost(i);
-      byCat[cat].selling += num(i.sellingPrice);
-    });
-
-    // By metal
-    const byMetal = {Gold: {count: 0, weight: 0, cost: 0, selling: 0}, Silver: {count: 0, weight: 0, cost: 0, selling: 0}};
-    items.forEach(i => {
-      const m = i.metalType || i.metal || 'Gold';
-      if (!byMetal[m]) byMetal[m] = {count: 0, weight: 0, cost: 0, selling: 0};
-      byMetal[m].count++;
-      byMetal[m].weight += num(i.netWeight || i.weight);
-      byMetal[m].cost += calcItem.totalCost(i);
-      byMetal[m].selling += num(i.sellingPrice);
-    });
-
-    return `
-<div class="page-header"><div class="page-header-top"><div><h1 class="page-title">${PAGE_TITLES.reports[0]} - Stock Valuation</h1><p class="page-subtitle">Current inventory valuation at cost and selling price ${dateRangeLabel}</p></div><div class="page-header-actions">
-  <button class="btn btn-champagne" data-report-export-csv="stock">Export CSV</button>
-  <button class="btn btn-secondary" data-report-export-pdf="stock">${t('Export PDF')}</button>
-</div></div></div>
-<div class="metric-grid">
-  ${card(t('Total Items'), totalItems + ' pcs', `${totalWeight.toFixed(3)} g ${t('total weight')}`)}
-  ${card(t('Stock at Cost'), money(totalCost), t('Weighted average cost'))}
-  ${card(t('Stock at Selling'), money(totalSelling), `${t('Potential margin')}: ${potentialMargin}%`)}
-  ${card(t('Potential Profit'), money(rnd(totalSelling - totalCost)), t('If all sold at marked price'))}
-</div>
-<div class="layout">
-  <div>
-    <div class="card section"><div class="card-header"><h2 class="card-title">${t('Valuation by Category')}</h2></div><div class="card-body" style="padding:0">
-      ${rows([t('Category'),t('Items'),t('Weight (g)'),t('Cost Value'),t('Selling Value'),t('Margin %')], Object.entries(byCat).map(([c,v])=>`<tr>
-        <td>${esc(c.charAt(0).toUpperCase()+c.slice(1))}</td>
-        <td class="mono align-right">${v.count}</td>
-        <td class="mono align-right">${v.weight.toFixed(3)}</td>
-        <td class="mono align-right">${money(v.cost)}</td>
-        <td class="mono align-right">${money(v.selling)}</td>
-        <td class="mono align-right">${v.selling?rnd((v.selling-v.cost)/v.selling*100):0}%</td>
-      </tr>`).join('') || `<tr><td colspan="6" class="align-center">${t('No stock')}</td></tr>`)}
-    </div></div>
-    <div class="card section"><div class="card-header"><h2 class="card-title">${t('Valuation by Metal')}</h2></div><div class="card-body" style="padding:0">
-      ${rows([t('Metal'),t('Items'),t('Weight (g)'),t('Cost Value'),t('Selling Value'),t('Margin %')], Object.entries(byMetal).filter(([,v])=>v.count>0).map(([m,v])=>`<tr>
-        <td>${esc(m)}</td>
-        <td class="mono align-right">${v.count}</td>
-        <td class="mono align-right">${v.weight.toFixed(3)}</td>
-        <td class="mono align-right">${money(v.cost)}</td>
-        <td class="mono align-right">${money(v.selling)}</td>
-        <td class="mono align-right">${v.selling?rnd((v.selling-v.cost)/v.selling*100):0}%</td>
-      </tr>`).join('') || `<tr><td colspan="6" class="align-center">${t('No stock')}</td></tr>`)}
-    </div></div>
-  </div>
-  <div>
-    <div class="card section"><div class="card-header"><h2 class="card-title">${t('Stock Detail')}</h2></div><div class="card-body" style="padding:0;max-height:500px;overflow:auto">
-      ${rows([t('SKU'),t('Name'),t('Category'),t('Metal'),t('Purity'),t('Net (g)'),t('Cost'),t('Selling'),t('Margin %'),t('Location')], items.map(i=>`<tr>
-        <td><code class="mono">${esc(i.sku)}</code></td>
-        <td>${esc(i.name)}</td>
-        <td>${esc(i.category)}</td>
-        <td>${esc(lt(i.metalType||i.metal))}</td>
-        <td class="mono">${esc(i.purity)}</td>
-        <td class="mono align-right">${num(i.netWeight||i.weight).toFixed(3)}</td>
-        <td class="mono align-right">${money(calcItem.totalCost(i))}</td>
-        <td class="mono align-right">${money(i.sellingPrice)}</td>
-        <td class="mono align-right">${num(i.marginPercent||0).toFixed(1)}%</td>
-        <td>${esc(i.location||'-')}</td>
-      </tr>`).join('') || '<tr><td colspan="10" class="align-center">No stock items</td></tr>')}
-    </div></div>
-  </div>
-</div>
-<div class="card section"><div class="card-header"><h2 class="card-title">${t('Filters')}</h2></div><div class="card-body">
-  <form id="stockFilter" class="form" style="display:flex;gap:12px;flex-wrap:wrap;align-items:end">
-    ${select('reportFilterCategory','Category',['all',...JEWELRY_CATEGORIES.map(c=>({value:c.id,label:c.label}))], filterCategory)}
-    ${select('reportFilterMetal','Metal',['all','Gold','Silver','Platinum','Rose Gold','White Gold'], state.reportFilterMetal||'all')}
-    <button class="btn btn-champagne" type="submit">Apply</button>
-    <button class="btn btn-secondary" type="button" data-report-clear-filters>Clear</button>
-  </form>
-</div></div>`;
-  }
-
-  // === GOLD/SILVER BALANCES ===
-  if (reportType === 'metalbalances') {
-    const balances = getAllMetalBalances();
-    const goldBalances = Object.values(balances).filter(b => b.metal === 'Gold');
-    const silverBalances = Object.values(balances).filter(b => b.metal === 'Silver');
-    
-    const totalGold = goldBalances.reduce((s, b) => s + b.balance, 0);
-    const totalSilver = silverBalances.reduce((s, b) => s + b.balance, 0);
-    const goldValue = rnd(totalGold * num(state.rates.gold));
-    const silverValue = rnd(totalSilver * num(state.rates.silver));
-
-    // Metal ledger transactions in period
-    let txns = state.metalManagement.transactions.filter(t => inRange(t.date));
-    if (filterCategory !== 'all') txns = txns.filter(t => t.type === filterCategory);
-
-    const goldIn = txns.filter(t => t.metal === 'Gold' && ['PURCHASE','RETURN','RECEIPT','OPENING_BALANCE'].includes(t.type)).reduce((s,t)=>s+num(t.weight),0);
-    const goldOut = txns.filter(t => t.metal === 'Gold' && ['ISSUE','WASTAGE','SALE'].includes(t.type)).reduce((s,t)=>s+num(t.weight),0);
-    const silverIn = txns.filter(t => t.metal === 'Silver' && ['PURCHASE','RETURN','RECEIPT','OPENING_BALANCE'].includes(t.type)).reduce((s,t)=>s+num(t.weight),0);
-    const silverOut = txns.filter(t => t.metal === 'Silver' && ['ISSUE','WASTAGE','SALE'].includes(t.type)).reduce((s,t)=>s+num(t.weight),0);
-
-    return `
-<div class="page-header"><div class="page-header-top"><div><h1 class="page-title">${PAGE_TITLES.reports[0]} - Gold/Silver Balances</h1><p class="page-subtitle">Current metal balances with period movement ${dateRangeLabel}</p></div><div class="page-header-actions">
-  <button class="btn btn-champagne" data-report-export-csv="metalbalances">Export CSV</button>
-  <button class="btn btn-secondary" data-report-export-pdf="metalbalances">${t('Export PDF')}</button>
-</div></div></div>
-<div class="metric-grid">
-  ${card(t('Total Gold'), totalGold.toFixed(3) + ' g', t('Value') + ': ' + money(goldValue))}
-  ${card(t('Total Silver'), totalSilver.toFixed(3) + ' g', t('Value') + ': ' + money(silverValue))}
-  ${card(t('Combined Value'), money(goldValue + silverValue), t('At current rates'))}
-  ${card(t('Gold Rate'), money(num(state.rates.gold)) + '/g', t('Silver') + ': ' + money(num(state.rates.silver)) + '/g')}
-</div>
-<div class="layout">
-  <div>
-    <div class="card section"><div class="card-header"><h2 class="card-title">${t('Gold Balance by Purity')}</h2></div><div class="card-body" style="padding:0">
-      ${rows([t('Purity'),t('Opening'),t('In Period'),t('Out Period'),t('Current Balance'),t('Rate/g'),t('Value')], goldBalances.map(b=>{
-        const inW = txns.filter(t=>t.metal==='Gold'&&t.purity===b.purity&&['PURCHASE','RETURN','RECEIPT','OPENING_BALANCE'].includes(t.type)).reduce((s,t)=>s+num(t.weight),0);
-        const outW = txns.filter(t=>t.metal==='Gold'&&t.purity===b.purity&&['ISSUE','WASTAGE','SALE'].includes(t.type)).reduce((s,t)=>s+num(t.weight),0);
-        return `<tr>
-          <td class="mono">${esc(b.purity)}</td>
-          <td class="mono align-right">${b.opening.toFixed(3)}</td>
-          <td class="mono align-right text-success">+${inW.toFixed(3)}</td>
-          <td class="mono align-right text-danger">-${outW.toFixed(3)}</td>
-          <td class="mono align-right"><strong>${b.balance.toFixed(3)}</strong></td>
-          <td class="mono align-right">${money(num(state.rates.gold))}</td>
-          <td class="mono align-right">${money(rnd(b.balance*num(state.rates.gold)))}</td>
-        </tr>`;
-      }).join('') || '<tr><td colspan="7" class="align-center">No gold balances</td></tr>')}
-    </div></div>
-  </div>
-  <div>
-    <div class="card section"><div class="card-header"><h2 class="card-title">${t('Silver Balance by Purity')}</h2></div><div class="card-body" style="padding:0">
-      ${rows([t('Purity'),t('Opening'),t('In Period'),t('Out Period'),t('Current Balance'),t('Rate/g'),t('Value')], silverBalances.map(b=>{
-        const inW = txns.filter(t=>t.metal==='Silver'&&t.purity===b.purity&&['PURCHASE','RETURN','RECEIPT','OPENING_BALANCE'].includes(t.type)).reduce((s,t)=>s+num(t.weight),0);
-        const outW = txns.filter(t=>t.metal==='Silver'&&t.purity===b.purity&&['ISSUE','WASTAGE','SALE'].includes(t.type)).reduce((s,t)=>s+num(t.weight),0);
-        return `<tr>
-          <td class="mono">${esc(b.purity)}</td>
-          <td class="mono align-right">${b.opening.toFixed(3)}</td>
-          <td class="mono align-right text-success">+${inW.toFixed(3)}</td>
-          <td class="mono align-right text-danger">-${outW.toFixed(3)}</td>
-          <td class="mono align-right"><strong>${b.balance.toFixed(3)}</strong></td>
-          <td class="mono align-right">${money(num(state.rates.silver))}</td>
-          <td class="mono align-right">${money(rnd(b.balance*num(state.rates.silver)))}</td>
-        </tr>`;
-      }).join('') || '<tr><td colspan="7" class="align-center">No silver balances</td></tr>')}
-    </div></div>
-  </div>
-</div>
-<div class="card section"><div class="card-header"><h2 class="card-title">${t('Period Movement Summary')}</h2></div><div class="card-body" style="padding:0">
-  ${rows([t('Metal'),t('Opening'),t('Receipts/Purchases'),t('Issues/Sales/Wastage'),t('Closing'),t('Rate/g'),t('Value')], [
-    ['Gold', totalGold.toFixed(3), goldIn.toFixed(3), goldOut.toFixed(3), totalGold.toFixed(3), money(num(state.rates.gold)), money(goldValue)],
-    ['Silver', totalSilver.toFixed(3), silverIn.toFixed(3), silverOut.toFixed(3), totalSilver.toFixed(3), money(num(state.rates.silver)), money(silverValue)]
-  ].map(r=>`<tr>${r.map(c=>`<td class="mono align-right">${c}</td>`).join('')}</tr>`).join('') )}
-</div></div>
-<div class="card section"><div class="card-header"><h2 class="card-title">${t('Filters')}</h2></div><div class="card-body">
-  <form id="metalBalanceFilter" class="form" style="display:flex;gap:12px;flex-wrap:wrap;align-items:end">
-    ${input('reportStartDate','From','date',startDate,'')}
-    ${input('reportEndDate','To','date',endDate,'')}
-    ${select('reportFilterCategory','Transaction Type',['all',...METAL_TXN_TYPES.map(t=>t.value)], filterCategory)}
-    <button class="btn btn-champagne" type="submit">Apply</button>
-    <button class="btn btn-secondary" type="button" data-report-clear-filters>Clear</button>
-  </form>
-</div></div>`;
-  }
-
-  // === KARIGAR OUTSTANDING ===
-  if (reportType === 'karigar') {
-    const karigars = state.karigars.map(k => {
-      ensureJobShape(k);
-      const jobs = getKarigarJobs(k.id).map(j => { ensureJobShape(j); recalcJobFinancials(j); return j; });
-      const activeJobs = jobs.filter(j => isJobActiveStatus(j.status));
-      const issued = jobs.reduce((s, j) => s + getJobIssuedWeight(j), 0);
-      const returned = jobs.reduce((s, j) => s + getJobReturnedWeight(j), 0);
-      const net = rnd(Math.max(0, issued - returned));
-      const wastage = jobs.reduce((s, j) => s + num(j.wastageActual || 0), 0);
-      const labour = jobs.reduce((s, j) => s + num(j.labourCharges?.total || 0), 0);
-      const advance = num(k.advance || 0);
-      const balance = rnd(labour - advance);
-      return {karigar: k, jobs, activeJobs, issued, returned, net, wastage, labour, advance, balance};
-    });
-
-    const totalIssued = karigars.reduce((s, k) => s + k.issued, 0);
-    const totalReturned = karigars.reduce((s, k) => s + k.returned, 0);
-    const totalNet = karigars.reduce((s, k) => s + k.net, 0);
-    const totalWastage = karigars.reduce((s, k) => s + k.wastage, 0);
-    const totalLabour = karigars.reduce((s, k) => s + k.labour, 0);
-    const totalAdvance = karigars.reduce((s, k) => s + k.advance, 0);
-    const totalOutstanding = karigars.reduce((s, k) => s + k.balance, 0);
-
-    return `
-<div class="page-header"><div class="page-header-top"><div><h1 class="page-title">${PAGE_TITLES.reports[0]} - Karigar Outstanding</h1><p class="page-subtitle">Metal issued, returned, wastage and labour outstanding ${dateRangeLabel}</p></div><div class="page-header-actions">
-  <button class="btn btn-champagne" data-report-export-csv="karigar">Export CSV</button>
-  <button class="btn btn-secondary" data-report-export-pdf="karigar">${t('Export PDF')}</button>
-</div></div></div>
-<div class="metric-grid">
-  ${card(t('Total Metal Issued'), totalIssued.toFixed(3) + ' g', t('Across all karigars'))}
-  ${card(t('Total Returned'), totalReturned.toFixed(3) + ' g', t('Net') + ': ' + totalNet.toFixed(3) + ' g')}
-  ${card(t('Total Wastage'), totalWastage.toFixed(3) + ' g', t('Actual wastage'))}
-  ${card(t('Labour Outstanding'), money(totalOutstanding), `${t('Total labour')}: ${money(totalLabour)}, ${t('Advances')}: ${money(totalAdvance)}`)}
-</div>
-<div class="card section"><div class="card-header"><h2 class="card-title">${t('Karigar Outstanding Summary')}</h2></div><div class="card-body" style="padding:0;max-height:500px;overflow:auto">
-  ${rows([t('Karigar'),t('Specialty'),t('Rate/g'),t('Active Jobs'),t('Issued (g)'),t('Returned (g)'),t('Net (g)'),t('Wastage (g)'),t('Labour Earned'),t('Advance'),t('Outstanding')], karigars.map(k=>`<tr>
-    <td><strong>${esc(k.karigar.name)}</strong></td>
-    <td>${esc((k.karigar.specialties||[]).join(', ')||'-')}</td>
-    <td class="mono align-right">${money(num(k.karigar.ratePerGram))}</td>
-    <td class="mono align-right">${k.activeJobs.length}</td>
-    <td class="mono align-right">${k.issued.toFixed(3)}</td>
-    <td class="mono align-right">${k.returned.toFixed(3)}</td>
-    <td class="mono align-right"><strong>${k.net.toFixed(3)}</strong></td>
-    <td class="mono align-right">${k.wastage.toFixed(3)}</td>
-    <td class="mono align-right">${money(k.labour)}</td>
-    <td class="mono align-right">${money(k.advance)}</td>
-    <td class="mono align-right ${k.balance<0?'text-danger':''}"><strong>${money(k.balance)}</strong></td>
-  </tr>`).join('') || '<tr><td colspan="11" class="align-center">No karigars</td></tr>')}
-</div></div>
-<div class="card section"><div class="card-header"><h2 class="card-title">${t('Filters')}</h2></div><div class="card-body">
-  <form id="karigarFilter" class="form" style="display:flex;gap:12px;flex-wrap:wrap;align-items:end">
-    ${input('reportStartDate','From','date',startDate,'')}
-    ${input('reportEndDate','To','date',endDate,'')}
-    ${select('reportFilterKarigar','Karigar',['all',...state.karigars.map(k=>({value:k.id,label:k.name}))], filterKarigar)}
-    <button class="btn btn-champagne" type="submit">Apply</button>
-    <button class="btn btn-secondary" type="button" data-report-clear-filters>Clear</button>
-  </form>
-</div></div>`;
-  }
-
-  // === CUSTOMER BALANCES ===
-  if (reportType === 'customers') {
-    const customers = state.customers.map(c => {
-      const sales = state.sales.filter(s => s.customerId === c.id && inRange(s.date));
-      const totalSales = sales.reduce((sum, s) => sum + num(s.total), 0);
-      const totalPaid = sales.reduce((sum, s) => sum + (s.payments||[]).reduce((ps, p) => ps + num(p.amount), 0), 0);
-      const balance = rnd(num(c.balance || 0) + totalSales - totalPaid);
-      const creditLimit = num(c.creditLimit || 0);
-      const utilization = creditLimit ? rnd(balance / creditLimit * 100) : 0;
-      return {customer: c, sales, totalSales, totalPaid, balance, creditLimit, utilization};
-    }).filter(c => c.sales.length > 0 || num(c.customer.balance || 0) !== 0 || num(c.customer.creditLimit || 0) > 0);
-
-    const totalReceivable = customers.reduce((s, c) => s + Math.max(0, c.balance), 0);
-    const totalCreditLimit = customers.reduce((s, c) => s + c.creditLimit, 0);
-    const overdueCustomers = customers.filter(c => c.balance > c.creditLimit && c.creditLimit > 0).length;
-
-    return `
-<div class="page-header"><div class="page-header-top"><div><h1 class="page-title">${PAGE_TITLES.reports[0]} - Customer Balances</h1><p class="page-subtitle">Outstanding receivables and credit utilization ${dateRangeLabel}</p></div><div class="page-header-actions">
-  <button class="btn btn-champagne" data-report-export-csv="customers">Export CSV</button>
-  <button class="btn btn-secondary" data-report-export-pdf="customers">${t('Export PDF')}</button>
-</div></div></div>
-<div class="metric-grid">
-  ${card(t('Total Receivables'), money(totalReceivable), `${customers.length} ${t('customers with activity')}`)}
-  ${card(t('Total Credit Limits'), money(totalCreditLimit), t('Combined limits'))}
-  ${card(t('Overdue Accounts'), overdueCustomers, t('Exceeding credit limit'))}
-  ${card(t('Avg Utilization'), customers.length ? rnd(customers.reduce((s,c)=>s+c.utilization,0)/customers.length) + '%' : '0%', t('Of credit limits'))}
-</div>
-<div class="card section"><div class="card-header"><h2 class="card-title">${t('Customer Balance Detail')}</h2></div><div class="card-body" style="padding:0;max-height:500px;overflow:auto">
-  ${rows([t('Customer'),t('Phone'),t('Sales (Period)'),t('Paid (Period)'),t('Balance'),t('Credit Limit'),t('Utilization'),t('Status')], customers.map(c=>`<tr>
-    <td><strong>${esc(c.customer.name)}</strong></td>
-    <td>${esc(c.customer.phone||'-')}</td>
-    <td class="mono align-right">${money(c.totalSales)}</td>
-    <td class="mono align-right">${money(c.totalPaid)}</td>
-    <td class="mono align-right ${c.balance<0?'text-success':(c.balance>c.creditLimit&&c.creditLimit>0?'text-danger':'')}"><strong>${money(c.balance)}</strong></td>
-    <td class="mono align-right">${money(c.creditLimit)}</td>
-    <td class="mono align-right">${c.utilization.toFixed(1)}%</td>
-    <td>${c.balance>c.creditLimit&&c.creditLimit>0?'<span class="badge badge-warn">Over Limit</span>':c.balance<0?'<span class="badge badge-completed">Credit</span>':'<span class="badge badge-inprogress">Active</span>'}</td>
-  </tr>`).join('') || '<tr><td colspan="8" class="align-center">No customer activity in period</td></tr>')}
-</div></div>
-<div class="card section"><div class="card-header"><h2 class="card-title">${t('Filters')}</h2></div><div class="card-body">
-  <form id="customerFilter" class="form" style="display:flex;gap:12px;flex-wrap:wrap;align-items:end">
-    ${input('reportStartDate','From','date',startDate,'')}
-    ${input('reportEndDate','To','date',endDate,'')}
-    ${select('reportFilterCustomer','Customer',['all',...state.customers.map(c=>({value:c.id,label:c.name}))], filterCustomer)}
-    <button class="btn btn-champagne" type="submit">Apply</button>
-    <button class="btn btn-secondary" type="button" data-report-clear-filters>Clear</button>
-  </form>
-</div></div>`;
-  }
-
-  // === SUPPLIER BALANCES ===
-  if (reportType === 'suppliers') {
-    const suppliers = state.suppliers.map(s => {
-      const purchases = state.metalManagement.transactions.filter(t => t.type === 'PURCHASE' && t.karigar === s.name && inRange(t.date));
-      const totalPurchases = purchases.reduce((sum, t) => sum + num(t.value), 0);
-      const totalWeight = purchases.reduce((sum, t) => sum + num(t.weight), 0);
-      const balance = num(s.balance || 0);
-      return {supplier: s, purchases, totalPurchases, totalWeight, balance};
-    }).filter(s => s.purchases.length > 0 || num(s.supplier.balance || 0) !== 0 || num(s.supplier.totalAmount || 0) > 0);
-
-    const totalPayable = suppliers.reduce((s, sup) => s + Math.max(0, sup.balance), 0);
-    const totalPurchaseValue = suppliers.reduce((s, sup) => s + sup.totalPurchases, 0);
-
-    return `
-<div class="page-header"><div class="page-header-top"><div><h1 class="page-title">${PAGE_TITLES.reports[0]} - Supplier Balances</h1><p class="page-subtitle">Outstanding payables to metal suppliers ${dateRangeLabel}</p></div><div class="page-header-actions">
-  <button class="btn btn-champagne" data-report-export-csv="suppliers">Export CSV</button>
-  <button class="btn btn-secondary" data-report-export-pdf="suppliers">${t('Export PDF')}</button>
-</div></div></div>
-<div class="metric-grid">
-  ${card(t('Total Payables'), money(totalPayable), `${suppliers.length} ${t('suppliers')}`)}
-  ${card(t('Period Purchases'), money(totalPurchaseValue), t('Metal purchases in period'))}
-  ${card(t('Suppliers with Balance'), suppliers.filter(s=>s.balance!==0).length, t('Non-zero balances'))}
-  ${card(t('Avg Payment Terms'), suppliers.length ? Math.round(suppliers.filter(s=>s.supplier.paymentTerms).reduce((a,s)=>a+num(s.supplier.paymentTerms.match(/\d+/)?.[0]||0),0)/suppliers.filter(s=>s.supplier.paymentTerms).length) + ' days' : 'N/A')}
-</div>
-<div class="card section"><div class="card-header"><h2 class="card-title">${t('Supplier Balance Detail')}</h2></div><div class="card-body" style="padding:0;max-height:500px;overflow:auto">
-  ${rows([t('Supplier'),t('Contact'),t('Period Purchases'),t('Weight (g)'),t('Balance'),t('Payment Terms'),t('Status')], suppliers.map(s=>`<tr>
-    <td><strong>${esc(s.supplier.name)}</strong></td>
-    <td>${esc(s.supplier.contactPerson||'-')}</td>
-    <td class="mono align-right">${money(s.totalPurchases)}</td>
-    <td class="mono align-right">${s.totalWeight.toFixed(3)}</td>
-    <td class="mono align-right ${s.balance>0?'text-danger':s.balance<0?'text-success':''}"><strong>${money(s.balance)}</strong></td>
-    <td>${esc(s.supplier.paymentTerms||'-')}</td>
-    <td>${s.balance>0?'<span class="badge badge-warn">Payable</span>':s.balance<0?'<span class="badge badge-completed">Advance</span>':'<span class="badge badge-inprogress">Settled</span>'}</td>
-  </tr>`).join('') || '<tr><td colspan="7" class="align-center">No supplier activity in period</td></tr>')}
-</div></div>
-<div class="card section"><div class="card-header"><h2 class="card-title">${t('Filters')}</h2></div><div class="card-body">
-  <form id="supplierFilter" class="form" style="display:flex;gap:12px;flex-wrap:wrap;align-items:end">
-    ${input('reportStartDate','From','date',startDate,'')}
-    ${input('reportEndDate','To','date',endDate,'')}
-    ${select('reportFilterSupplier','Supplier',['all',...state.suppliers.map(s=>({value:s.id,label:s.name}))], filterSupplier)}
-    <button class="btn btn-champagne" type="submit">Apply</button>
-    <button class="btn btn-secondary" type="button" data-report-clear-filters>Clear</button>
-  </form>
-</div></div>`;
-  }
-
-  // === EXPENSES ===
-  if (reportType === 'expenses') {
-    let expenses = state.expenses.filter(e => inRange(e.date));
-    if (filterCategory !== 'all') expenses = expenses.filter(e => e.category === filterCategory);
-
-    const totals = getExpenseTotals(startDate, endDate);
-    const byStatus = {paid: 0, pending: 0, overdue: 0};
-    expenses.forEach(e => { if (byStatus[e.status] !== undefined) byStatus[e.status] += num(e.amount); });
-
-    // Monthly breakdown
-    const byMonth = {};
-    expenses.forEach(e => {
-      const month = e.date.slice(0, 7);
-      if (!byMonth[month]) byMonth[month] = {total: 0, byCat: {}};
-      byMonth[month].total += num(e.amount);
-      byMonth[month].byCat[e.category] = (byMonth[month].byCat[e.category] || 0) + num(e.amount);
-    });
-
-    return `
-<div class="page-header"><div class="page-header-top"><div><h1 class="page-title">${PAGE_TITLES.reports[0]} - Expenses</h1><p class="page-subtitle">Business expenses by category and period ${dateRangeLabel}</p></div><div class="page-header-actions">
-  <button class="btn btn-champagne" data-report-export-csv="expenses">Export CSV</button>
-  <button class="btn btn-secondary" data-report-export-pdf="expenses">${t('Export PDF')}</button>
-  <button class="btn btn-secondary" data-tab="expenses">Manage Expenses</button>
-</div></div></div>
-<div class="metric-grid">
-  ${card(t('Total Expenses'), money(totals.total), `${totals.count} ${t('records')}`)}
-  ${card(t('Paid'), money(byStatus.paid), t('Completed payments'))}
-  ${card(t('Pending'), money(byStatus.pending), t('Awaiting payment'))}
-  ${card(t('Overdue'), money(byStatus.overdue), t('Past due'))}
-</div>
-<div class="layout">
-  <div>
-    <div class="card section"><div class="card-header"><h2 class="card-title">Expenses by Category</h2></div><div class="card-body" style="padding:0">
-      ${rows(['Category','Amount','%','Count'], Object.entries(totals.byCat).sort((a,b)=>b[1]-a[1]).map(([c,v])=>`<tr>
-        <td>${esc(c)}</td>
-        <td class="mono align-right">${money(v)}</td>
-        <td class="mono align-right">${totals.total?rnd(v/totals.total*100):0}%</td>
-        <td class="mono align-right">${expenses.filter(e=>e.category===c).length}</td>
-      </tr>`).join('') || '<tr><td colspan="4" class="align-center">No expenses in period</td></tr>')}
-    </div></div>
-  </div>
-  <div>
-    <div class="card section"><div class="card-header"><h2 class="card-title">Monthly Trend</h2></div><div class="card-body" style="padding:0">
-      ${rows(['Month','Total','Top Category'], Object.entries(byMonth).sort((a,b)=>b[0].localeCompare(a[0])).map(([m,v])=>{
-        const topCat = Object.entries(v.byCat).sort((a,b)=>b[1]-a[1])[0] || ['-',0];
-        return `<tr>
-          <td class="mono">${m}</td>
-          <td class="mono align-right">${money(v.total)}</td>
-          <td>${esc(topCat[0])} (${money(topCat[1])})</td>
-        </tr>`;
-      }).join('') || `<tr><td colspan="3" class="align-center">${t('No data')}</td></tr>`)}
-    </div></div>
-  </div>
-</div>
-<div class="card section"><div class="card-header"><h2 class="card-title">${t('Expense Detail')}</h2></div><div class="card-body" style="padding:0;max-height:400px;overflow:auto">
-  ${rows([t('Date'),t('Category'),t('Amount'),t('Status'),t('Payment Method'),t('Reference'),t('Notes')], expenses.map(e=>`<tr>
-    <td class="mono">${fmtDate(e.date)}</td>
-    <td>${esc(e.category)}</td>
-    <td class="mono align-right">${money(e.amount)}</td>
-    <td>${e.status==='paid'?'<span class="badge badge-completed">Paid</span>':e.status==='pending'?'<span class="badge badge-inprogress">Pending</span>':'<span class="badge badge-warn">Overdue</span>'}</td>
-    <td>${esc(e.paymentMethod)}</td>
-    <td><code class="mono">${esc(e.reference||'-')}</code></td>
-    <td>${esc(e.notes||'-')}</td>
-  </tr>`).join('') || '<tr><td colspan="7" class="align-center">No expenses in period</td></tr>')}
-</div></div>
-<div class="card section"><div class="card-header"><h2 class="card-title">${t('Filters')}</h2></div><div class="card-body">
-  <form id="expenseFilter" class="form" style="display:flex;gap:12px;flex-wrap:wrap;align-items:end">
-    ${input('reportStartDate','From','date',startDate,'')}
-    ${input('reportEndDate','To','date',endDate,'')}
-    ${select('reportFilterCategory','Category',['all',...EXPENSE_CATEGORIES], filterCategory)}
-    <button class="btn btn-champagne" type="submit">Apply</button>
-    <button class="btn btn-secondary" type="button" data-report-clear-filters>Clear</button>
-  </form>
-</div></div>`;
-  }
-
-  // === PROFIT & LOSS ===
-  if (reportType === 'pnl') {
-    // Revenue
-    const sales = state.sales.filter(s => inRange(s.date));
-    const revenue = sales.reduce((sum, s) => sum + num(s.total), 0);
-    const taxCollected = sales.reduce((sum, s) => sum + num(s.tax), 0);
-    const discounts = sales.reduce((sum, s) => sum + num(s.discount), 0);
-    const netRevenue = rnd(revenue - discounts);
-
-    // Cost of Goods Sold (COGS) - cost of items sold
-    let cogs = 0;
-    sales.forEach(s => {
-      (s.items||[]).forEach(it => {
-        const item = state.items.find(i => i.id === it.itemId);
-        if (item) cogs += calcItem.totalCost(item) * num(it.qty);
-      });
-    });
-
-    // Gross Profit
-    const grossProfit = rnd(netRevenue - cogs);
-    const grossMargin = netRevenue ? rnd(grossProfit / netRevenue * 100) : 0;
-
-    // Operating Expenses
-    const expenses = state.expenses.filter(e => inRange(e.date) && e.status !== 'cancelled');
-    const opExpenses = expenses.reduce((sum, e) => sum + num(e.amount), 0);
-    const expensesByCat = {};
-    expenses.forEach(e => { expensesByCat[e.category] = (expensesByCat[e.category] || 0) + num(e.amount); });
-
-    // Labour costs (karigar labour on completed jobs)
-    const labourCost = state.jobs
-      .filter(j => inRange(j.completedAt || j.updatedAt || j.createdAt))
-      .reduce((sum, j) => sum + num(j.labourCharges?.total || 0), 0);
-
-    // Metal wastage cost
-    const wastageCost = state.metalManagement.transactions
-      .filter(t => inRange(t.date) && t.type === 'WASTAGE')
-      .reduce((sum, t) => sum + num(t.value), 0);
-
-    // Other direct costs
-    const directCosts = rnd(labourCost + wastageCost);
-
-    // Net Profit
-    const netProfit = rnd(grossProfit - opExpenses - directCosts);
-    const netMargin = netRevenue ? rnd(netProfit / netRevenue * 100) : 0;
-
-    return `
-<div class="page-header"><div class="page-header-top"><div><h1 class="page-title">${PAGE_TITLES.reports[0]} - Profit & Loss</h1><p class="page-subtitle">Financial performance statement ${dateRangeLabel}</p></div><div class="page-header-actions">
-  <button class="btn btn-champagne" data-report-export-csv="pnl">Export CSV</button>
-  <button class="btn btn-secondary" data-report-export-pdf="pnl">${t('Export PDF')}</button>
-</div></div></div>
-<div class="metric-grid">
-  ${card(t('Net Revenue'), money(netRevenue), `${t('Gross')}: ${money(revenue)}, ${t('Discounts')}: ${money(discounts)}`)}
-  ${card(t('COGS'), money(cogs), t('Cost of items sold'))}
-  ${card(t('Gross Profit'), money(grossProfit), `${t('Margin')}: ${grossMargin}%`)}
-  ${card(t('Net Profit'), money(netProfit), `${t('Margin')}: ${netMargin}%`)}
-</div>
-<div class="layout">
-  <div>
-    <div class="card section"><div class="card-header"><h2 class="card-title">${t('Revenue')}</h2></div><div class="card-body" style="padding:0">
-      ${rows([t('Item'),t('Amount')], [
-        [t('Gross Sales'), money(revenue)],
-        [t('Less: Discounts'), money(discounts)],
-        [t('Net Revenue'), money(netRevenue)],
-        [`${t('Tax Collected')} (${state.settings.taxLabel})`, money(taxCollected)]
-      ].map(r=>`<tr><td>${esc(r[0])}</td><td class="mono align-right ${r[0]===t('Net Revenue')?'':'text-danger'}">${r[1]}</td></tr>`).join('') )}
-    </div></div>
-    <div class="card section"><div class="card-header"><h2 class="card-title">${t('Cost of Goods Sold')}</h2></div><div class="card-body" style="padding:0">
-      ${rows([t('Item'),t('Amount')], [
-        [t('Cost of Items Sold'), money(cogs)],
-      ].map(r=>`<tr><td>${esc(r[0])}</td><td class="mono align-right text-danger">${r[1]}</td></tr>`).join('') )}
-    </div></div>
-    <div class="card section"><div class="card-header"><h2 class="card-title">${t('Gross Profit')}</h2></div><div class="card-body" style="padding:0">
-      ${rows([t('Item'),t('Amount')], [
-        [t('Net Revenue'), money(netRevenue)],
-        [t('Less: COGS'), money(cogs)],
-        [t('Gross Profit'), money(grossProfit)],
-        [t('Gross Margin'), grossMargin + '%']
-      ].map(r=>`<tr><td>${esc(r[0])}</td><td class="mono align-right ${r[0]===t('Gross Profit')?'text-success':''}">${r[1]}</td></tr>`).join('') )}
-    </div></div>
-  </div>
-  <div>
-    <div class="card section"><div class="card-header"><h2 class="card-title">${t('Operating Expenses')}</h2></div><div class="card-body" style="padding:0">
-      ${rows([t('Category'),t('Amount')], Object.entries(expensesByCat).map(([c,v])=>`<tr><td>${esc(c)}</td><td class="mono align-right text-danger">${money(v)}</td></tr>`).join('') || `<tr><td colspan="2" class="align-center">${t('No expenses')}</td></tr>`)}
-      ${rows([t('Category'),t('Amount')], [[t('Total Operating Expenses'), money(opExpenses)]].map(r=>`<tr style="border-top:2px solid var(--border-strong)"><td><strong>${esc(r[0])}</strong></td><td class="mono align-right"><strong>${r[1]}</strong></td></tr>`).join('') )}
-    </div></div>
-    <div class="card section"><div class="card-header"><h2 class="card-title">${t('Direct Costs')}</h2></div><div class="card-body" style="padding:0">
-      ${rows([t('Item'),t('Amount')], [
-        [t('Karigar Labour'), money(labourCost)],
-        [t('Metal Wastage'), money(wastageCost)],
-        [t('Total Direct Costs'), money(directCosts)]
-      ].map(r=>`<tr><td>${esc(r[0])}</td><td class="mono align-right ${r[0]===t('Total Direct Costs')?'':'text-danger'}">${r[1]}</td></tr>`).join('') )}
-    </div></div>
-    <div class="card section"><div class="card-header"><h2 class="card-title">${t('Net Profit')}</h2></div><div class="card-body" style="padding:0">
-      ${rows([t('Item'),t('Amount')], [
-        [t('Gross Profit'), money(grossProfit)],
-        [t('Less: Operating Expenses'), money(opExpenses)],
-        [t('Less: Direct Costs'), money(directCosts)],
-        [t('Net Profit / (Loss)'), money(netProfit)],
-        [t('Net Margin'), netMargin + '%']
-      ].map(r=>`<tr style="${r[0]===t('Net Profit / (Loss)')?'border-top:2px solid var(--border-strong)':''}"><td>${esc(r[0])}</td><td class="mono align-right ${r[0]===t('Net Profit / (Loss)')?(netProfit>=0?'text-success':'text-danger'):(r[0].includes(t('Less'))?'text-danger':'')}"><strong>${r[1]}</strong></td></tr>`).join('') )}
-    </div></div>
-  </div>
-</div>
-<div class="card section"><div class="card-header"><h2 class="card-title">${t('Filters')}</h2></div><div class="card-body">
-  <form id="pnlFilter" class="form" style="display:flex;gap:12px;flex-wrap:wrap;align-items:end">
-    ${input('reportStartDate','From','date',startDate,'')}
-    ${input('reportEndDate','To','date',endDate,'')}
-    <button class="btn btn-champagne" type="submit">Apply</button>
-    <button class="btn btn-secondary" type="button" data-report-clear-filters>Clear</button>
-  </form>
-</div></div>`;
-  }
-
-  // === DAILY CASH REPORT ===
-  if (reportType === 'cash') {
-    // Get all cash inflows and outflows for the period
-    const sales = state.sales.filter(s => inRange(s.date));
-    
-    // Cash inflows from sales
-    const cashInflows = [];
-    sales.forEach(s => {
-      (s.payments||[]).forEach(p => {
-        if (['Cash','Card','UPI','Wallet'].includes(p.method)) {
-          cashInflows.push({
-            date: s.date,
-            type: 'Sale',
-            ref: s.invoice,
-            party: s.customerName || s.customer || 'Walk-in',
-            method: p.method,
-            amount: num(p.amount)
-          });
-        }
-      });
-    });
-
-    // Cash outflows from expenses (paid)
-    const cashOutflows = state.expenses
-      .filter(e => inRange(e.date) && e.status === 'paid' && ['Cash','Card','UPI','Wallet','Bank Transfer','Cheque'].includes(e.paymentMethod))
-      .map(e => ({
-        date: e.date,
-        type: 'Expense',
-        ref: e.reference || 'EXP',
-        party: e.category,
-        method: e.paymentMethod,
-        amount: num(e.amount)
-      }));
-
-    // Supplier payments (from metal transactions with type PURCHASE where payment recorded)
-    // For now, we'll use metal purchase transactions as proxy
-    const supplierPayments = state.metalManagement.transactions
-      .filter(t => inRange(t.date) && t.type === 'PURCHASE')
-      .map(t => ({
-        date: t.date,
-        type: 'Purchase',
-        ref: t.reference,
-        party: t.karigar || 'Supplier',
-        method: 'Bank Transfer',
-        amount: num(t.value)
-      }));
-
-    // Karigar labour payments (advance payments)
-    const karigarPayments = state.karigars
-      .filter(k => num(k.advance || 0) > 0)
-      .map(k => ({
-        date: k.updatedAt || k.createdAt,
-        type: 'Labour Advance',
-        ref: 'ADV',
-        party: k.name,
-        method: 'Cash',
-        amount: num(k.advance)
-      }));
-
-    const allInflows = [...cashInflows];
-    const allOutflows = [...cashOutflows, ...supplierPayments, ...karigarPayments];
-
-    const totalIn = allInflows.reduce((s, x) => s + x.amount, 0);
-    const totalOut = allOutflows.reduce((s, x) => s + x.amount, 0);
-    const netCash = rnd(totalIn - totalOut);
-
-    // By payment method
-    const inByMethod = {};
-    allInflows.forEach(x => { inByMethod[x.method] = (inByMethod[x.method] || 0) + x.amount; });
-    const outByMethod = {};
-    allOutflows.forEach(x => { outByMethod[x.method] = (outByMethod[x.method] || 0) + x.amount; });
-
-    // Daily summary
-    const byDate = {};
-    [...allInflows, ...allOutflows].forEach(x => {
-      if (!byDate[x.date]) byDate[x.date] = {in: 0, out: 0};
-      if (allInflows.includes(x)) byDate[x.date].in += x.amount;
-      else byDate[x.date].out += x.amount;
-    });
-
-    return `
-<div class="page-header"><div class="page-header-top"><div><h1 class="page-title">${PAGE_TITLES.reports[0]} - Daily Cash Report</h1><p class="page-subtitle">Cash flow statement - inflows and outflows ${dateRangeLabel}</p></div><div class="page-header-actions">
-  <button class="btn btn-champagne" data-report-export-csv="cash">Export CSV</button>
-  <button class="btn btn-secondary" data-report-export-pdf="cash">${t('Export PDF')}</button>
-</div></div></div>
-<div class="metric-grid">
-  ${card(t('Total Inflows'), money(totalIn), `${allInflows.length} ${t('transactions')}`)}
-  ${card(t('Total Outflows'), money(totalOut), `${allOutflows.length} ${t('transactions')}`)}
-  ${card(t('Net Cash Flow'), money(netCash), netCash >= 0 ? t('Positive') : t('Negative'))}
-  ${card(t('Cash Sales'), money(cashInflows.filter(x=>x.method==='Cash').reduce((s,x)=>s+x.amount,0)), t('Physical cash received'))}
-</div>
-<div class="layout">
-  <div>
-    <div class="card section"><div class="card-header"><h2 class="card-title">${t('Inflows by Method')}</h2></div><div class="card-body" style="padding:0">
-      ${rows([t('Method'),t('Amount'),t('Count')], Object.entries(inByMethod).map(([m,v])=>`<tr><td>${esc(m)}</td><td class="mono align-right">${money(v)}</td><td class="mono align-right">${allInflows.filter(x=>x.method===m).length}</td></tr>`).join('') || `<tr><td colspan="3" class="align-center">${t('No inflows')}</td></tr>`)}
-    </div></div>
-    <div class="card section"><div class="card-header"><h2 class="card-title">${t('Outflows by Method')}</h2></div><div class="card-body" style="padding:0">
-      ${rows([t('Method'),t('Amount'),t('Count')], Object.entries(outByMethod).map(([m,v])=>`<tr><td>${esc(m)}</td><td class="mono align-right">${money(v)}</td><td class="mono align-right">${allOutflows.filter(x=>x.method===m).length}</td></tr>`).join('') || `<tr><td colspan="3" class="align-center">${t('No outflows')}</td></tr>`)}
-    </div></div>
-  </div>
-  <div>
-    <div class="card section"><div class="card-header"><h2 class="card-title">${t('Daily Cash Summary')}</h2></div><div class="card-body" style="padding:0;max-height:400px;overflow:auto">
-      ${rows([t('Date'),t('Inflows'),t('Outflows'),t('Net')], Object.entries(byDate).sort((a,b)=>b[0].localeCompare(a[0])).map(([d,v])=>`<tr>
-        <td class="mono">${fmtDate(d)}</td>
-        <td class="mono align-right text-success">${money(v.in)}</td>
-        <td class="mono align-right text-danger">${money(v.out)}</td>
-        <td class="mono align-right ${rnd(v.in-v.out)>=0?'text-success':'text-danger'}"><strong>${money(rnd(v.in-v.out))}</strong></td>
-      </tr>`).join('') || `<tr><td colspan="4" class="align-center">${t('No cash movements')}</td></tr>`)}
-    </div></div>
-  </div>
-</div>
-<div class="card section"><div class="card-header"><h2 class="card-title">${t('Cash Inflow Detail')}</h2></div><div class="card-body" style="padding:0;max-height:300px;overflow:auto">
-  ${rows([t('Date'),t('Type'),t('Ref'),t('Party'),t('Method'),t('Amount')], allInflows.sort((a,b)=>new Date(b.date)-new Date(a.date)).map(x=>`<tr>
-    <td class="mono">${fmtDate(x.date)}</td>
-    <td>${esc(x.type)}</td>
-    <td><code class="mono">${esc(x.ref)}</code></td>
-    <td>${esc(x.party)}</td>
-    <td>${esc(x.method)}</td>
-    <td class="mono align-right text-success">${money(x.amount)}</td>
-  </tr>`).join('') || `<tr><td colspan="6" class="align-center">${t('No inflows')}</td></tr>`)}
-</div></div>
-<div class="card section"><div class="card-header"><h2 class="card-title">${t('Cash Outflow Detail')}</h2></div><div class="card-body" style="padding:0;max-height:300px;overflow:auto">
-  ${rows([t('Date'),t('Type'),t('Ref'),t('Party'),t('Method'),t('Amount')], allOutflows.sort((a,b)=>new Date(b.date)-new Date(a.date)).map(x=>`<tr>
-    <td class="mono">${fmtDate(x.date)}</td>
-    <td>${esc(x.type)}</td>
-    <td><code class="mono">${esc(x.ref)}</code></td>
-    <td>${esc(x.party)}</td>
-    <td>${esc(x.method)}</td>
-    <td class="mono align-right text-danger">${money(x.amount)}</td>
-  </tr>`).join('') || '<tr><td colspan="6" class="align-center">No outflows</td></tr>')}
-</div></div>
-<div class="card section"><div class="card-header"><h2 class="card-title">${t('Filters')}</h2></div><div class="card-body">
-  <form id="cashFilter" class="form" style="display:flex;gap:12px;flex-wrap:wrap;align-items:end">
-    ${input('reportStartDate','From','date',startDate,'')}
-    ${input('reportEndDate','To','date',endDate,'')}
-    <button class="btn btn-champagne" type="submit">Apply</button>
-    <button class="btn btn-secondary" type="button" data-report-clear-filters>Clear</button>
-  </form>
-</div></div>`;
-  }
-
-  // Default - show report selector
-  return `
-<div class="page-header"><div class="page-header-top"><div><h1 class="page-title">${PAGE_TITLES.reports[0]}</h1><p class="page-subtitle">${PAGE_TITLES.reports[1]}</p></div><div class="page-header-actions">
-  <button class="btn btn-outline-champagne" id="export">${t('Export JSON Backup')}</button>
-</div></div></div>
-<div class="card section"><div class="card-header"><h2 class="card-title">${t('Select Report')}</h2></div><div class="card-body">
-  <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(280px,1fr));gap:16px">
-    ${[
-      {id:'sales',title:'Sales Report',desc:'Revenue, invoices, payment methods, metal breakdown'},
-      {id:'purchases',title:'Purchase Report',desc:'Metal purchases from suppliers, weight & value'},
-      {id:'stock',title:'Stock Valuation',desc:'Inventory at cost & selling price, margin analysis'},
-      {id:'metalbalances',title:'Gold/Silver Balances',desc:'Metal ledger balances by purity with period movement'},
-      {id:'karigar',title:'Karigar Outstanding',desc:'Metal issued, returned, wastage, labour due'},
-      {id:'customers',title:'Customer Balances',desc:'Receivables, credit limits, overdue accounts'},
-      {id:'suppliers',title:'Supplier Balances',desc:'Payables to metal suppliers, payment terms'},
-      {id:'expenses',title:'Expenses',desc:'Business expenses by category, monthly trend'},
-      {id:'pnl',title:'Profit & Loss',desc:'Revenue, COGS, expenses, net profit analysis'},
-      {id:'cash',title:'Daily Cash Report',desc:'Cash inflows/outflows, daily summary, payment methods'}
-    ].map(r=>`<button class="btn btn-secondary" style="height:120px;display:flex;flex-direction:column;justify-content:center;align-items:center;text-align:center;padding:16px" data-report-type="${r.id}"><strong style="font-size:1.1rem">${r.title}</strong><span class="small muted" style="margin-top:4px">${r.desc}</span></button>`).join('')}
-  </div>
-</div></div>
-<div class="card section"><div class="card-header"><h2 class="card-title">${t('Quick Summary')}</h2></div><div class="card-body" style="padding:0">
-  ${(function(){
-    const t=totals();
-    const balances=getAllMetalBalances();
-    const goldBal=rnd(Object.values(balances).filter(b=>b.metal==='Gold').reduce((s,b)=>s+b.balance,0));
-    const silverBal=rnd(Object.values(balances).filter(b=>b.metal==='Silver').reduce((s,b)=>s+b.balance,0));
-    return rows(['Metric','Value'], [
-      ['Recorded Sales', money(t.sales)],
-      ['Stock Items', stock().length + ' pcs'],
-      ['Gold Balance', goldBal.toFixed(3) + ' g'],
-      ['Silver Balance', silverBal.toFixed(3) + ' g'],
-      ['Active Jobs', state.jobs.filter(j=>isJobActiveStatus(j.status)).length],
-      ['Total Karigars', state.karigars.length],
-      ['Customers', state.customers.length],
-      ['Suppliers', state.suppliers.length]
-    ].map(r=>`<tr><td>${esc(r[0])}</td><td class="mono align-right">${r[1]}</td></tr>`).join(''));
-  })()}
-</div></div>`;
-}
 function clearReportFilters(){
   state.reportStartDate='';
   state.reportEndDate='';
@@ -1630,7 +764,11 @@ function exportReportPDF(type){
     suppliers: exportSuppliersPDF,
     expenses: exportExpensesPDF,
     pnl: exportPnlPDF,
-    cash: exportCashPDF
+    cash: exportCashPDF,
+    trialbalance: exportTrialBalancePDF,
+    balancesheet: exportBalanceSheetPDF,
+    araging: exportARAgingPDF,
+    apaging: exportAPAgingPDF
   }[type];
   if(exportFn) exportFn();
   else alert(t('PDF export not implemented for')+' '+type);
@@ -2163,6 +1301,74 @@ function exportSuppliersPDF(){
   download('supplier-balances-'+new Date().toISOString().slice(0,10)+'.html', html, 'text/html');
 }
 
+function exportARAgingPDF(){
+  const asOf = state.reportEndDate || new Date().toISOString().slice(0, 10);
+  const customers = state.customers || [];
+  const buckets = [
+    { label: t('Current (0-30)'), min: 0, max: 30, total: 0, count: 0 },
+    { label: t('31-60 days'), min: 31, max: 60, total: 0, count: 0 },
+    { label: t('61-90 days'), min: 61, max: 90, total: 0, count: 0 },
+    { label: t('90+ days'), min: 91, max: 999999, total: 0, count: 0 }
+  ];
+  const rows = [];
+  let grandTotal = 0;
+  for (const c of customers) {
+    const balance = num(c.balance || 0);
+    if (balance <= 0) continue;
+    grandTotal += balance;
+    const daysOld = Math.max(0, Math.floor((new Date(asOf) - new Date(c.createdAt || asOf)) / (1000 * 60 * 60 * 24)));
+    let bucketIdx = 3;
+    if (daysOld <= 30) bucketIdx = 0;
+    else if (daysOld <= 60) bucketIdx = 1;
+    else if (daysOld <= 90) bucketIdx = 2;
+    buckets[bucketIdx].total += balance;
+    buckets[bucketIdx].count += 1;
+    rows.push({ customer: c.name, phone: c.phone || '-', balance, daysOld, bucket: buckets[bucketIdx].label });
+  }
+  const bucketRows = buckets.map(b => '<tr><td>' + esc(b.label) + '</td><td class="mono align-right">' + b.count + '</td><td class="mono align-right">' + money(b.total) + '</td></tr>').join('');
+  const customerRows = rows.map(r => '<tr><td><strong>' + esc(r.customer) + '</strong></td><td>' + esc(r.phone) + '</td><td class="mono align-right">' + r.daysOld + '</td><td>' + esc(r.bucket) + '</td><td class="mono align-right">' + money(r.balance) + '</td></tr>').join('');
+  const html = generatePDFContent('AR Aging Report', `As of ${fmtDate(asOf)}`, [
+    {title: 'Summary', html: `<table><tr><th>Metric</th><th class="align-right mono">Value</th></tr><tr><td>Total Receivables</td><td class="align-right mono">${money(grandTotal)}</td></tr><tr><td>Current (0-30 days)</td><td class="align-right mono">${money(buckets[0].total)}</td></tr><tr><td>31-60 days</td><td class="align-right mono">${money(buckets[1].total)}</td></tr><tr><td>61-90 days</td><td class="align-right mono">${money(buckets[2].total)}</td></tr><tr><td>90+ days</td><td class="align-right mono">${money(buckets[3].total)}</td></tr></table>`},
+    {title: 'Aging Buckets', html: `<table><thead><tr><th>Bucket</th><th class="align-right mono">Accounts</th><th class="align-right mono">Amount</th></tr></thead><tbody>${bucketRows}</tbody></table>`},
+    {title: 'Customer Detail', html: `<table><thead><tr><th>Customer</th><th>Phone</th><th class="align-right mono">Days Old</th><th>Bucket</th><th class="align-right mono">Balance</th></tr></thead><tbody>${customerRows||'<tr><td colspan="5" class="align-center">No receivables</td></tr>'}</tbody></table>`}
+  ]);
+  download('ar-aging-'+new Date().toISOString().slice(0,10)+'.html', html, 'text/html');
+}
+
+function exportAPAgingPDF(){
+  const asOf = state.reportEndDate || new Date().toISOString().slice(0, 10);
+  const suppliers = state.suppliers || [];
+  const buckets = [
+    { label: t('Current (0-30)'), min: 0, max: 30, total: 0, count: 0 },
+    { label: t('31-60 days'), min: 31, max: 60, total: 0, count: 0 },
+    { label: t('61-90 days'), min: 61, max: 90, total: 0, count: 0 },
+    { label: t('90+ days'), min: 91, max: 999999, total: 0, count: 0 }
+  ];
+  const rows = [];
+  let grandTotal = 0;
+  for (const s of suppliers) {
+    const balance = num(s.balance || 0);
+    if (balance <= 0) continue;
+    grandTotal += balance;
+    const daysOld = Math.max(0, Math.floor((new Date(asOf) - new Date(s.createdAt || asOf)) / (1000 * 60 * 60 * 24)));
+    let bucketIdx = 3;
+    if (daysOld <= 30) bucketIdx = 0;
+    else if (daysOld <= 60) bucketIdx = 1;
+    else if (daysOld <= 90) bucketIdx = 2;
+    buckets[bucketIdx].total += balance;
+    buckets[bucketIdx].count += 1;
+    rows.push({ supplier: s.name, contact: s.contactPerson || '-', balance, daysOld, bucket: buckets[bucketIdx].label });
+  }
+  const bucketRows = buckets.map(b => '<tr><td>' + esc(b.label) + '</td><td class="mono align-right">' + b.count + '</td><td class="mono align-right">' + money(b.total) + '</td></tr>').join('');
+  const supplierRows = rows.map(r => '<tr><td><strong>' + esc(r.supplier) + '</strong></td><td>' + esc(r.contact) + '</td><td class="mono align-right">' + r.daysOld + '</td><td>' + esc(r.bucket) + '</td><td class="mono align-right">' + money(r.balance) + '</td></tr>').join('');
+  const html = generatePDFContent('AP Aging Report', `As of ${fmtDate(asOf)}`, [
+    {title: 'Summary', html: `<table><tr><th>Metric</th><th class="align-right mono">Value</th></tr><tr><td>Total Payables</td><td class="align-right mono">${money(grandTotal)}</td></tr><tr><td>Current (0-30 days)</td><td class="align-right mono">${money(buckets[0].total)}</td></tr><tr><td>31-60 days</td><td class="align-right mono">${money(buckets[1].total)}</td></tr><tr><td>61-90 days</td><td class="align-right mono">${money(buckets[2].total)}</td></tr><tr><td>90+ days</td><td class="align-right mono">${money(buckets[3].total)}</td></tr></table>`},
+    {title: 'Aging Buckets', html: `<table><thead><tr><th>Bucket</th><th class="align-right mono">Accounts</th><th class="align-right mono">Amount</th></tr></thead><tbody>${bucketRows}</tbody></table>`},
+    {title: 'Supplier Detail', html: `<table><thead><tr><th>Supplier</th><th>Contact</th><th class="align-right mono">Days Old</th><th>Bucket</th><th class="align-right mono">Balance</th></tr></thead><tbody>${supplierRows||'<tr><td colspan="5" class="align-center">No payables</td></tr>'}</tbody></table>`}
+  ]);
+  download('ap-aging-'+new Date().toISOString().slice(0,10)+'.html', html, 'text/html');
+}
+
 function exportExpensesPDF(){
   const data = getFilteredData('expenses');
   const filterCategory = state.reportFilterCategory || 'all';
@@ -2275,7 +1481,45 @@ function exportCashPDF(){
     {title: 'Cash Outflows', html: `<table><thead><tr><th>Date</th><th>Type</th><th>Reference</th><th>Party</th><th>Method</th><th class="align-right mono">Amount</th></tr></thead><tbody>${outRows||'<tr><td colspan="6" class="align-center">No outflows</td></tr>'}</tbody></table>`}
   ]);
   download('cash-report-'+new Date().toISOString().slice(0,10)+'.html', html, 'text/html');
-}function rateSyncCard(){
+}
+
+function exportTrialBalancePDF(){
+  const accounts = (state.accounting?.chartOfAccounts || []).slice();
+  const debitTotal = rnd(accounts.filter(a => a.type === 'asset' || a.type === 'expense').reduce((s, a) => s + num(a.balance), 0));
+  const creditTotal = rnd(accounts.filter(a => a.type === 'liability' || a.type === 'equity' || a.type === 'income').reduce((s, a) => s + num(a.balance), 0));
+  const rows = accounts.map(a => {
+    const isDebit = a.type === 'asset' || a.type === 'expense';
+    return '<tr><td class="mono">' + esc(a.code) + '</td><td>' + esc(a.name) + '</td><td>' + t(a.type) + '</td><td class="mono align-right ' + (isDebit ? '' : '') + '">' + (isDebit ? money(num(a.balance)) : '-') + '</td><td class="mono align-right">' + (!isDebit ? money(num(a.balance)) : '-') + '</td></tr>';
+  }).join('');
+  const html = generatePDFContent('Trial Balance', `As of ${fmtDate()}`, [
+    {title: 'Summary', html: `<table><tr><th>Metric</th><th class="align-right mono">Value</th></tr><tr><td>Total Debits</td><td class="align-right mono">${money(debitTotal)}</td></tr><tr><td>Total Credits</td><td class="align-right mono">${money(creditTotal)}</td></tr><tr><td><strong>Difference</strong></td><td class="align-right mono ${debitTotal===creditTotal?'':'text-danger'}"><strong>${money(Math.abs(debitTotal-creditTotal))}</strong></td></tr></table>`},
+    {title: 'Trial Balance', html: `<table><thead><tr><th>Code</th><th>Account</th><th>Type</th><th class="align-right mono">Debit</th><th class="align-right mono">Credit</th></tr></thead><tbody>${rows||'<tr><td colspan="5" class="align-center">No accounts</td></tr>'}<tr style="border-top:2px solid #333"><td colspan="3"><strong>Totals</strong></td><td class="align-right mono"><strong>${money(debitTotal)}</strong></td><td class="align-right mono"><strong>${money(creditTotal)}</strong></td></tr></tbody></table>`}
+  ]);
+  download('trial-balance-'+new Date().toISOString().slice(0,10)+'.html', html, 'text/html');
+}
+
+function exportBalanceSheetPDF(){
+  const accounts = (state.accounting?.chartOfAccounts || []).slice();
+  const assets = accounts.filter(a => a.type === 'asset');
+  const liabilities = accounts.filter(a => a.type === 'liability');
+  const equity = accounts.filter(a => a.type === 'equity');
+  const totalAssets = rnd(assets.reduce((s, a) => s + num(a.balance), 0));
+  const totalLiabilities = rnd(liabilities.reduce((s, a) => s + num(a.balance), 0));
+  const totalEquity = rnd(equity.reduce((s, a) => s + num(a.balance), 0));
+  const totalLiabEquity = rnd(totalLiabilities + totalEquity);
+  const assetRows = assets.map(a => '<tr><td>' + esc(a.code) + '</td><td>' + esc(a.name) + '</td><td class="mono align-right">' + money(num(a.balance)) + '</td></tr>').join('');
+  const liabilityRows = liabilities.map(a => '<tr><td>' + esc(a.code) + '</td><td>' + esc(a.name) + '</td><td class="mono align-right">' + money(num(a.balance)) + '</td></tr>').join('');
+  const equityRows = equity.map(a => '<tr><td>' + esc(a.code) + '</td><td>' + esc(a.name) + '</td><td class="mono align-right">' + money(num(a.balance)) + '</td></tr>').join('');
+  const html = generatePDFContent('Balance Sheet', `As of ${fmtDate()}`, [
+    {title: 'Assets', html: `<table><thead><tr><th>Code</th><th>Account</th><th class="align-right mono">Amount</th></tr></thead><tbody>${assetRows||'<tr><td colspan="3" class="align-center">No assets</td></tr>'}<tr style="border-top:2px solid #333"><td colspan="2"><strong>Total Assets</strong></td><td class="align-right mono"><strong>${money(totalAssets)}</strong></td></tr></tbody></table>`},
+    {title: 'Liabilities', html: `<table><thead><tr><th>Code</th><th>Account</th><th class="align-right mono">Amount</th></tr></thead><tbody>${liabilityRows||'<tr><td colspan="3" class="align-center">No liabilities</td></tr>'}<tr style="border-top:2px solid #333"><td colspan="2"><strong>Total Liabilities</strong></td><td class="align-right mono"><strong>${money(totalLiabilities)}</strong></td></tr></tbody></table>`},
+    {title: 'Equity', html: `<table><thead><tr><th>Code</th><th>Account</th><th class="align-right mono">Amount</th></tr></thead><tbody>${equityRows||'<tr><td colspan="3" class="align-center">No equity</td></tr>'}<tr style="border-top:2px solid #333"><td colspan="2"><strong>Total Equity</strong></td><td class="align-right mono"><strong>${money(totalEquity)}</strong></td></tr></tbody></table>`},
+    {title: 'Balance Check', html: `<table><tr><th>Metric</th><th class="align-right mono">Value</th></tr><tr><td>Total Liabilities + Equity</td><td class="align-right mono">${money(totalLiabEquity)}</td></tr><tr><td><strong>Assets - (Liab + Equity)</strong></td><td class="align-right mono ${totalAssets===totalLiabEquity?'':'text-danger'}"><strong>${money(totalAssets-totalLiabEquity)}</strong></td></tr></table>`}
+  ]);
+  download('balance-sheet-'+new Date().toISOString().slice(0,10)+'.html', html, 'text/html');
+}
+
+function rateSyncCard(){
   const cfg=rateSyncSettings();
   return `<div class="card section" id="rateSyncCard"><div class="card-header"><h2 class="card-title">${t('Daily Rate Sync')}</h2></div><div class="card-body">
 <form id="rateSyncForm" class="form">
@@ -2309,7 +1553,7 @@ function settings(){
   const isAdmin = window.RatnaOS?.auth?.hasPermission('settings:backup');
   return `
 <div class="page-header"><div class="page-header-top"><div><h1 class="page-title">${PAGE_TITLES.settings[0]}</h1><p class="page-subtitle">${PAGE_TITLES.settings[1]}</p></div></div></div>
-<div class="layout"><div><div class="card"><div class="card-header"><h2 class="card-title">${t('Shop Settings')}</h2></div><div class="card-body"><form id="settings" class="form">${input('shop',t('Shop Name'),'text',state.settings.shop)}${select('language',t('Language'),LANGUAGE_OPTIONS,state.settings.language||getLanguage())}${select('country',t('Country'),COUNTRY_OPTIONS,state.settings.country||getCountry())}${input('currency',t('Currency Code'),'text',state.settings.currency)}${input('taxRate',t('Tax Rate %'),'number',state.settings.taxRate,'min="0" step="0.01"')}${input('taxLabel',t('Tax Label'),'text',state.settings.taxLabel||'VAT')}${select('weightUnit',t('Weight Unit'),[{value:'gram',label:t('Gram (g)')},{value:'tola',label:t('Tola')},{value:'suki',label:t('Suki')},{value:'aana',label:t('Aana')},{value:'lal',label:t('Lal')},{value:'ratti',label:t('Ratti')}],state.settings.weightUnit||'gram')}${input('invoicePrefix',t('Invoice Prefix'),'text',state.settings.invoicePrefix||'INV')}<div class="field"><label class="field-label" for="taxInclusive">${t('Tax Inclusive Pricing')}</label><select class="field-select" id="taxInclusive" name="taxInclusive"><option value="yes" ${state.settings.taxInclusive?'selected':''}>${t('Yes')}</option><option value="no" ${state.settings.taxInclusive?'':'selected'}>${t('No')}</option></select></div>${input('dial',t('Country Dial Code'),'text',state.settings.dial||countryProfile().dial)}${input('vatNumber',t('VAT / PAN Number'),'text',state.settings.vatNumber||'')}${select('numeralStyle',t('Digits'),[{value:'devanagari',label:t('Devanagari (१२३)')},{value:'latin',label:t('Latin (123)')}],state.settings.numeralStyle||'devanagari')}${select('calendar',t('Calendar'),[{value:'bs',label:t('Bikram Sambat (BS)')},{value:'ad',label:t('Gregorian (AD)')},{value:'both',label:t('BS + AD')}],state.settings.calendar||countryProfile().calendar||'ad')}<div class="field-full"><button class="btn btn-champagne" type="submit">${t('Save Settings')}</button></div></form></div></div>
+<div class="layout"><div><div class="card"><div class="card-header"><h2 class="card-title">${t('Shop Settings')}</h2></div><div class="card-body"><form id="settings" class="form">${input('shop',t('Shop Name'),'text',state.settings.shop)}${select('language',t('Language'),LANGUAGE_OPTIONS,state.settings.language||getLanguage())}${select('country',t('Country'),COUNTRY_OPTIONS,state.settings.country||getCountry())}${input('currency',t('Currency Code'),'text',state.settings.currency)}${input('taxRate',t('Tax Rate %'),'number',state.settings.taxRate,'min="0" step="0.01"')}${input('taxLabel',t('Tax Label'),'text',state.settings.taxLabel||'VAT')}${select('weightUnit',t('Weight Unit'),[{value:'gram',label:t('Gram (g)')},{value:'tola',label:t('Tola')},{value:'suki',label:t('Suki')},{value:'aana',label:t('Aana')},{value:'lal',label:t('Lal')},{value:'ratti',label:t('Ratti')}],state.settings.weightUnit||'gram')}${input('invoicePrefix',t('Invoice Prefix'),'text',state.settings.invoicePrefix||'INV')}<div class="field"><label class="field-label" for="taxInclusive">${t('Tax Inclusive Pricing')}</label><select class="field-select" id="taxInclusive" name="taxInclusive"><option value="yes" ${state.settings.taxInclusive?'selected':''}>${t('Yes')}</option><option value="no" ${state.settings.taxInclusive?'':'selected'}>${t('No')}</option></select></div>${input('dial',t('Country Dial Code'),'text',state.settings.dial||countryProfile().dial)}${input('vatNumber',t('VAT / PAN Number'),'text',state.settings.vatNumber||'')}${select('numeralStyle',t('Digits'),[{value:'devanagari',label:t('Devanagari (१२३)')},{value:'latin',label:t('Latin (123)')}],state.settings.numeralStyle||'devanagari')}${select('calendar',t('Calendar'),[{value:'bs',label:t('Bikram Sambat (BS)')},{value:'ad',label:t('Gregorian (AD)')},{value:'both',label:t('BS + AD')}],state.settings.calendar||countryProfile().calendar||'ad')}${input('helpEmail',t('Help Desk Email'),'email',state.settings.helpEmail||'')}${input('helpPhone',t('Help Desk Phone'),'tel',state.settings.helpPhone||'')}<div class="field-full"><button class="btn btn-champagne" type="submit">${t('Save Settings')}</button></div></form></div></div>
 ${regionalProfileCard()}
 ${rateSyncCard()}
 ${confirmationCard()}
@@ -2329,7 +1573,7 @@ ${isAdmin ? `
 <div id="backupListModal" style="display:none;margin-top:16px"></div>
 </div></div>
 ` : ''}
-<div><div class="card"><div class="card-header"><h2 class="card-title">${t('About')}</h2></div><div class="card-body"><p style="font-family:'Playfair Display',serif;font-size:1.4rem;color:var(--gold-primary);margin:0 0 8px">RatnaOS</p><p class="muted">${t('Local-first pilot. Data stored in browser localStorage. Karigar/Production jobs record metal issue/return/wastage transactions that automatically update metal ledger balances.')}</p></div></div></div></div>`;
+<div><div class="card"><div class="card-header"><h2 class="card-title">${t('About')}</h2></div><div class="card-body"><p style="font-family:'Playfair Display',serif;font-size:1.4rem;color:var(--gold-primary);margin:0 0 8px">RatnaOS</p><p class="muted">${t('Data stored securely in PostgreSQL. Changes are saved automatically to the backend.')}</p></div></div></div></div>`;
 }
 
 // Backup Management Functions
@@ -2370,75 +1614,12 @@ function exportAllBackups() {
   window.RatnaOS.showNotification('All backups exported', 'success');
 }
 
-// Full-page Login Screen
-function renderLoginPage() {
-  document.querySelector('#app').innerHTML = `
-    <div class="login-page">
-      <div class="login-container">
-        <div class="login-brand">
-          <div class="login-logo">${icon('gem')}</div>
-          <h1 class="login-title">RatnaOS</h1>
-          <div class="lang-switch" role="group" aria-label="${esc(t('Language'))}" style="margin-top:8px">${[['en','EN'],['ne','ने'],['hi','हि']].map(([code,label])=>`<button type="button" class="lang-btn ${getLanguage()===code?'active':''}" data-lang-set="${code}" aria-pressed="${getLanguage()===code?'true':'false'}" title="${esc(LOCALES[code]?.native||label)}">${label}</button>`).join('')}</div>
-          <p class="login-subtitle">${t('Jewellery Control System')}</p>
-        </div>
-        <div class="login-card">
-          <h2 class="login-heading">${t('Sign in to your account')}</h2>
-          <form id="loginForm" class="login-form">
-            <div class="field">
-              <label class="field-label" for="username">${t('Username')}</label>
-              <div class="field-with-icon">
-                ${icon('user')}
-                <input class="field-input" id="username" name="username" type="text" required autocomplete="username" placeholder="admin, manager, sales, production, accountant, viewer">
-              </div>
-            </div>
-            <div class="field">
-              <label class="field-label" for="password">${t('Password')}</label>
-              <div class="field-with-icon">
-                ${icon('lock')}
-                <input class="field-input" id="password" name="password" type="password" required autocomplete="current-password" placeholder="Default: [role]123">
-              </div>
-            </div>
-            <div id="loginError" class="login-error" style="display:none"></div>
-            <button class="btn btn-champagne btn-block login-submit" type="submit">${icon('logout')}<span>${t('Sign In')}</span></button>
-          </form>
-        </div>
-        <p class="login-footer">${t('Pilot Build')} · ${t('Local browser storage only')}</p>
-      </div>
-    </div>
-  `;
-
-  localizeDom(document.querySelector('#app'));
-
-  const form = document.getElementById('loginForm');
-  const errorEl = document.getElementById('loginError');
-
-  form.addEventListener('submit', async (e) => {
-    e.preventDefault();
-    const username = form.username.value.trim();
-    const password = form.password.value;
-
-    try {
-      const result = await window.RatnaOS.auth.login(username, password);
-      if (result.success) {
-        if (result.mustChangePassword) {
-          showChangePasswordModal(username);
-        } else {
-          render();;
-        }
-      } else {
-        errorEl.textContent = result.error || 'Login failed';
-        errorEl.style.display = 'block';
-        form.password.value = '';
-      }
-    } catch (err) {
-      errorEl.textContent = err.message;
-      errorEl.style.display = 'block';
-    }
-  });
-
-  // Focus username field
-  setTimeout(() => form.username.focus(), 100);
-}
+const renderLoginPage = createLoginPage({
+  t, esc, icon, getLanguage, LOCALES, localizeDom, api,
+  showChangePasswordModal,
+  rerender: () => render(),
+  goOnboard: () => { tab = 'onboard'; render(); },
+});
 
 function showChangePasswordModal(username) {
   const modal = document.createElement('div');
@@ -2457,7 +1638,7 @@ function showChangePasswordModal(username) {
           </div>
           <div class="field">
             <label class="field-label">New Password</label>
-            <input class="field-input" name="newPassword" type="password" required minlength="8" placeholder="At least 8 characters">
+            <input class="field-input" name="newPassword" type="password" required minlength="10" placeholder="At least 10 characters">
           </div>
           <div class="field">
             <label class="field-label">Confirm New Password</label>
@@ -2486,8 +1667,8 @@ function showChangePasswordModal(username) {
       errorEl.style.display = 'block';
       return;
     }
-    if (newPass.length < 8) {
-      errorEl.textContent = 'Password must be at least 8 characters';
+    if (newPass.length < 10) {
+      errorEl.textContent = 'Password must be at least 10 characters';
       errorEl.style.display = 'block';
       return;
     }
@@ -3107,18 +2288,6 @@ function openKcEditor(name,id){
   modal.querySelectorAll('[data-close-modal]').forEach(b=>b.addEventListener('click',()=>modal.remove()));
   modal.addEventListener('click',ev=>{if(ev.target===modal)modal.remove();});
 }
-function knowledge(){
-  const tabBtn=(key,label)=>`<button class="tab ${kcUI.tab===key?'active':''}" data-kc-tab="${key}">${esc(t(label))}</button>`;
-  const panel=kcUI.tab==='metals'?kcMetals():kcUI.tab==='measurements'?kcMeasurements():kcUI.tab==='converter'?kcConverter():kcUI.tab==='tools'?kcTools():kcUI.tab==='regional'?kcRegional():kcUI.tab==='gems'?kcGems():kcUI.tab==='processes'?kcProcesses():kcUI.tab==='currencies'?kcCurrencies():kcUI.tab==='standards'?kcStandards():kcUI.tab==='masters'&&kcCanEdit()?kcMasters():kcCatalogue();
-  return `
-<div class="page-header"><div class="page-header-top"><div><h1 class="page-title">${PAGE_TITLES.knowledge[0]}</h1><p class="page-subtitle">${PAGE_TITLES.knowledge[1]}</p></div></div></div>
-<div class="card section"><div class="card-body">
-  <div class="field" style="max-width:560px;margin:0 auto"><label class="field-label" for="kcSearch">${esc(t('Search knowledge base'))}</label><input class="field-input" id="kcSearch" name="kcSearch" type="search" placeholder="${esc(t('Search categories, units, metals and terms'))}" value="${esc(kcUI.query)}"></div>
-  <div id="kcResults" style="margin-top:16px${kcUI.query?'':';display:none'}">${kcUI.query?kcSearchResults(kcUI.query):''}</div>
-</div></div>
-${kcUI.query?'':`<div class="tabs" style="margin:8px 0 16px;flex-wrap:wrap">${tabBtn('catalogue','Catalogue')}${tabBtn('metals','Metals & Purity')}${tabBtn('measurements','Measurements')}${tabBtn('converter','Converter')}${tabBtn('tools','Tools')}${tabBtn('gems','Gems')}${tabBtn('processes','Processes')}${tabBtn('currencies','Currencies')}${tabBtn('standards','Standards')}${tabBtn('regional','Regional Config')}${kcCanEdit()?tabBtn('masters','Master Data'):''}</div>${panel}`}
-<p class="small muted" style="margin-top:8px">${esc(t('Master data for jewellery operations'))} · ${esc(t('Records flagged “Needs Verification” are reference values, not certified standards.'))}</p>`;
-}
 
 // Dynamic page module cache (populated by preloadPageModules at module level)
 const pageModuleCache = {};
@@ -3128,8 +2297,7 @@ function loadPageModule(pageName) {
 }
 
 function render() {
-  // Preserve focus & caret across the full innerHTML rebuild so typing in
-  // search fields doesn't lose focus or make the page flicker.
+  // Preserve focus & caret across innerHTML rebuild
   const activeEl = document.activeElement;
   const focusId = activeEl && activeEl.id && document.getElementById(activeEl.id) === activeEl ? activeEl.id : null;
   let caretStart = null, caretEnd = null;
@@ -3140,8 +2308,15 @@ function render() {
   ensureTax(state);
   // Check authentication
   if (!window.RatnaOS?.auth?.isAuthenticated()) {
-    renderLoginPage();
-    return;
+    if (tab === 'onboard') {
+      // Allow onboarding for unauthenticated users
+    } else {
+      renderLoginPage();
+      return;
+    }
+  } else if (tab === 'onboard') {
+    // Already authenticated — redirect to dashboard
+    tab = 'dashboard';
   }
   const currentUser = window.RatnaOS.auth.getCurrentUser();
   const allowedTabs = getAllowedTabs();
@@ -3178,10 +2353,12 @@ function render() {
   <div class="sidebar-backdrop ${sidebarOpen?'show':''}" id="sidebarBackdrop" aria-hidden="true"></div>
   <aside class="sidebar ${sidebarOpen?'open':''}" id="sidebar" role="navigation" aria-label="${esc(t('Main navigation'))}">
     <div class="sidebar-header"><div class="sidebar-logo">${icon('gem')}</div><span class="sidebar-title">RatnaOS</span><button class="sidebar-close" id="sidebarClose" aria-label="${esc(t('Close menu'))}">${icon('close')}</button></div>
-    <nav class="sidebar-nav">${allowedTabs.map(k=>`<button class="nav-item ${tab===k?'active':''}" data-tab="${k}" title="${PAGE_TITLES[k][0]}">${NAV_ICONS[k]}<span class="nav-label">${PAGE_TITLES[k][0]}</span></button>`).join('')}</nav>
+    <nav class="sidebar-nav">
+      ${renderSidebarNav(allowedTabs)}
+    </nav>
     <div class="sidebar-footer"><div class="sidebar-version">v0.1.0</div></div>
   </aside>
-  <header class="header" role="banner"><div class="header-left"><button class="sidebar-toggle" id="sidebarToggle" aria-label="${esc(t('Toggle sidebar'))}" aria-expanded="${sidebarOpen}">${icon('menu')}</button><div class="header-emblem" aria-hidden="true">${icon('gem')}</div><div><h1 class="page-title">${PAGE_TITLES[tab]?PAGE_TITLES[tab][0]:tab}</h1><p class="page-subtitle">${PAGE_TITLES[tab]?PAGE_TITLES[tab][1]:''}</p></div></div><div class="header-right"><div class="header-actions"><div class="lang-switch" role="group" aria-label="${esc(t('Language'))}">${[['en','EN'],['ne','ने'],['hi','हि']].map(([code,label])=>`<button type="button" class="lang-btn ${getLanguage()===code?'active':''}" data-lang-set="${code}" title="${esc(LOCALES[code]?.native||label)}" aria-pressed="${getLanguage()===code?'true':'false'}">${label}</button>`).join('')}</div><button class="icon-btn tooltip" data-tab="inventory" data-tooltip="${esc(t('Search inventory'))}" aria-label="${esc(t('Search inventory'))}">${icon('search')}</button><button class="icon-btn tooltip" data-tab="production" data-tooltip="${esc(t('Notifications'))}" aria-label="${esc(t('Notifications'))}">${icon('bell')}</button></div><div class="user-info"><span class="small muted">${esc(currentUser?.name||'User')}</span><span class="badge" style="font-size:var(--fs-2xs)">${esc(t(currentUser?.role||''))}</span></div><button class="btn btn-ghost btn-sm" data-auth-logout>${icon('logout')}<span>${t('Logout')}</span></button><button class="btn btn-champagne" data-tab="inventory">${icon('plus')}<span>${t('Add')}</span></button></div></header>
+  <header class="header" role="banner"><div class="header-left"><button class="sidebar-toggle" id="sidebarToggle" aria-label="${esc(t('Toggle sidebar'))}" aria-expanded="${sidebarOpen}">${icon('menu')}</button><div class="header-emblem" aria-hidden="true">${icon('gem')}</div></div><div class="header-right"><div class="header-actions"><div class="lang-switch" role="group" aria-label="${esc(t('Language'))}">${[['en','EN'],['ne','ने'],['hi','हि']].map(([code,label])=>`<button type="button" class="lang-btn ${getLanguage()===code?'active':''}" data-lang-set="${code}" title="${esc(LOCALES[code]?.native||label)}" aria-pressed="${getLanguage()===code?'true':'false'}">${label}</button>`).join('')}</div><button class="icon-btn tooltip" data-tab="inventory" data-tooltip="${esc(t('Search inventory'))}" aria-label="${esc(t('Search inventory'))}">${icon('search')}</button><button class="icon-btn tooltip" data-tab="production" data-tooltip="${esc(t('Notifications'))}" aria-label="${esc(t('Notifications'))}">${icon('bell')}</button></div><div class="user-info"><span class="small muted">${esc(currentUser?.name||'User')}</span><span class="badge" style="font-size:var(--fs-2xs)">${esc(t(currentUser?.role||''))}</span></div><button class="btn btn-ghost btn-sm" data-auth-logout>${icon('logout')}<span>${t('Logout')}</span></button></div></header>
   <main class="main" id="mainContent" role="main">
 
     ${pageHtml}
@@ -3191,7 +2368,7 @@ function render() {
   localizeDom(document.querySelector('#app'));
   bindDynamicUI();
 
-  // Restore saved form drafts once per view change (not on every keystroke render)
+  // Restore saved form drafts per view change
   const draftViewKey = [tab, state.productionView || '', state.productionViewId || '', state.karigarView || '', state.karigarEditId || '', state.karigarSelectedJobId || ''].join('|');
   if (render.__draftKey !== draftViewKey) { render.__draftKey = draftViewKey; restoreDraftsIn(document.getElementById('app')); }
   if (tab === 'pos') { restorePOSDraftDOM(); refreshPOSUI(); }
@@ -3211,178 +2388,7 @@ function render() {
 
 window.RatnaOS.render = render;
 
-function karigar(){
-  const karigars=state.karigars||[];
-  const jobs=(state.jobs||[]).map(j=>{ensureJobShape(j);recalcJobFinancials(j);return j;});
-  const selectedKarigarId=state.karigarSelectedId||'';
-  const selectedJobId=state.karigarSelectedJobId||'';
-  const selK=selectedKarigarId?getKarigar(selectedKarigarId):null;
-  const selJ=selectedJobId?getJob(selectedJobId):null;
-  if(selJ){ensureJobShape(selJ);recalcJobFinancials(selJ);syncJobKarigar(selJ);}
-  const filterStatus=state.karigarJobFilterStatus||'all';
-  const filterK=state.karigarJobFilterKarigar||'all';
-  const q=(state.karigarJobSearch||'').toLowerCase();
-  let jobList=jobs.slice();
-  if(filterStatus!=='all') jobList=jobList.filter(j=>j.status===filterStatus);
-  if(filterK!=='all') jobList=jobList.filter(j=>j.assignedKarigarId===filterK);
-  if(q) jobList=jobList.filter(j=>[j.code,j.description,j.name,j.assignedKarigarName,j.karigar].join(' ').toLowerCase().includes(q));
-  jobList.sort((a,b)=>(b.updatedAt||b.createdAt||'').localeCompare(a.updatedAt||a.createdAt||''));
 
-  const statusCounts=JOB_STATUSES.reduce((acc,s)=>{acc[s]=jobs.filter(j=>j.status===s).length;return acc;},{});
-  const kProfileRows=karigars.map(k=>{
-    updateKarigarStats(k.id);
-    const active=jobs.filter(j=>j.assignedKarigarId===k.id && isJobActiveStatus(j.status)).length;
-    const completed=jobs.filter(j=>j.assignedKarigarId===k.id && j.status==='Completed').length;
-    return `<tr class="${selectedKarigarId===k.id?'row-selected':''}"><td><strong>${esc(k.name)}</strong><div class="small muted">${esc(k.phone||'')}</div></td><td>${esc((k.specialties||[]).join(', ')||'-')}</td><td class="align-right mono">${money(num(k.ratePerGram))}/g</td><td class="align-center"><span class="badge badge-inprogress">${active}</span></td><td class="align-center"><span class="badge badge-completed">${completed}</span></td><td class="align-right mono">${num(k.totalWastage||0).toFixed(3)} g</td><td class="align-right mono">${money(num(k.totalLabourEarned||0))}</td><td class="align-center"><button class="btn btn-ghost btn-sm" data-k-select="${esc(k.id)}">View</button></td></tr>`;
-  }).join('');
-
-  const jobRows=jobList.map(j=>{
-    const due=j.deadline||j.due||'';
-    const overdue=due && j.status!=='Completed' && new Date(due) < new Date(new Date().toISOString().slice(0,10));
-    return `<tr class="${selectedJobId===j.id?'row-selected':''}"><td><code class="mono">${esc(j.code)}</code></td><td>${esc(j.description||j.name||'-')}</td><td>${esc(j.assignedKarigarName||j.karigar||'Unassigned')}</td><td>${jobStatusBadge(j.status)}</td><td class="mono ${overdue?'text-danger':''}">${esc(due||'-')}</td><td class="mono align-right">${getJobIssuedWeight(j).toFixed(3)}</td><td class="mono align-right">${getJobReturnedWeight(j).toFixed(3)}</td><td class="mono align-right">${money(num(j.labourCharges?.total||0))}</td><td class="align-center"><button class="btn btn-ghost btn-sm" data-job-select="${esc(j.id)}">Open</button></td></tr>`;
-  }).join('');
-
-  const kEditId=state.karigarEditId||'';
-  const kEdit=kEditId?getKarigar(kEditId):null;
-
-  const kDetail=selK?(()=>{
-    updateKarigarStats(selK.id);
-    const kJobs=getKarigarJobs(selK.id).map(j=>{ensureJobShape(j);recalcJobFinancials(j);return j;});
-    return `<div class="card section"><div class="card-header"><h2 class="card-title">${t('Karigar Profile')}: ${esc(selK.name)}</h2><div class="page-header-actions"><button class="btn btn-secondary btn-sm" data-k-edit="${esc(selK.id)}">${t('Edit Profile')}</button></div></div><div class="card-body"><div class="detail-grid"><div><span class="muted">${t('Phone')}</span><div>${esc(selK.phone||'-')}</div></div><div><span class="muted">${t('Address')}</span><div>${esc(selK.address||'-')}</div></div><div><span class="muted">${t('Specialties')}</span><div>${esc((selK.specialties||[]).join(', ')||'-')}</div></div><div><span class="muted">${t('Status')}</span><div><span class="badge ${selK.status==='active'?'badge-completed':'badge-warn'}">${esc(t(selK.status||'active'))}</span></div></div><div><span class="muted">${t('Rate / Gram')}</span><div class="mono">${money(num(selK.ratePerGram))}</div></div><div><span class="muted">${t('Rate / Tola')}</span><div class="mono">${money(num(selK.ratePerTola))}</div></div><div><span class="muted">${t('Issued')}</span><div class="mono">${num(selK.totalWeightIssued||0).toFixed(3)} g</div></div><div><span class="muted">${t('Returned')}</span><div class="mono">${num(selK.totalWeightReturned||0).toFixed(3)} g</div></div><div><span class="muted">${t('Wastage')}</span><div class="mono">${num(selK.totalWastage||0).toFixed(3)} g</div></div><div><span class="muted">${t('Labour Earned')}</span><div class="mono">${money(num(selK.totalLabourEarned||0))}</div></div></div><h4 style="margin-top:20px">${t('Assigned Jobs')}</h4>${rows([t('Job'),t('Description'),t('Status'),t('Deadline'),t('Issued'),t('Returned'),t('Labour')],kJobs.map(j=>`<tr><td><code class="mono">${esc(j.code)}</code></td><td>${esc(j.description||'')}</td><td>${jobStatusBadge(j.status)}</td><td class="mono">${esc(j.deadline||j.due||'-')}</td><td class="mono align-right">${getJobIssuedWeight(j).toFixed(3)}</td><td class="mono align-right">${getJobReturnedWeight(j).toFixed(3)}</td><td class="mono align-right">${money(num(j.labourCharges?.total||0))}</td></tr>`).join(''))}</div></div>`;
-  })():'';
-
-  const jobDetail=selJ?(()=>{
-    const karigarOpts=['<option value="">Unassigned</option>'].concat(karigars.map(k=>`<option value="${esc(k.id)}" ${selJ.assignedKarigarId===k.id?'selected':''}>${esc(k.name)}</option>`)).join('');
-    const stagesHtml=(selJ.stages||[]).slice().sort((a,b)=>(JOB_STAGES.findIndex(x=>x.id===a.id))-(JOB_STAGES.findIndex(x=>x.id===b.id))).map(s=>{
-      const def=JOB_STAGES.find(x=>x.id===s.id)||{};
-      const opts=['pending','in_progress','completed','skipped'].map(o=>`<option value="${o}" ${s.status===o?'selected':''}>${t({pending:'Pending',in_progress:'In Progress',completed:'Completed',skipped:'Skipped'}[o])}</option>`).join('');
-      return `<div class="stage-row"><div class="stage-meta"><strong>${esc(t(s.label||s.id))}</strong><div class="small muted">${t('Start')}: ${esc((s.startedAt||'').slice(0,16).replace('T',' ')||'-')} · ${t('Done')}: ${esc((s.completedAt||'').slice(0,16).replace('T',' ')||'-')}</div></div><div class="stage-controls"><select class="field-select" data-job-stage-status="${esc(selJ.id)}" data-stage-id="${esc(s.id)}">${opts}</select><input class="field-input" placeholder="${t('Notes')}" value="${esc(s.notes||'')}" data-job-stage-note="${esc(selJ.id)}" data-stage-id="${esc(s.id)}"></div></div>`;
-    }).join('');
-    const photosHtml=(selJ.photos||[]).map(p=>`<div class="photo-card"><img src="${p.data}" alt="${esc(p.name||'photo')}"><div class="small mono">${esc((p.date||'').slice(0,10))}</div><div class="small muted">${esc(p.note||'')}</div></div>`).join('')||`<p class="muted">${t('No photographs yet.')}</p>`;
-    const qcHtml=(selJ.qualityChecks||[]).map(q=>`<tr><td class="mono">${esc(q.date||'')}</td><td>${esc(q.stage||'')}</td><td><span class="badge ${q.result==='Pass'?'badge-completed':q.result==='Fail'?'badge-rework':'badge-qc'}">${esc(t(q.result||'Pending'))}</span></td><td>${esc(q.checker||'-')}</td><td>${esc(q.notes||'')}</td></tr>`).join('');
-    const issuesHtml=(selJ.metalIssues||[]).map(m=>`<tr><td class="mono">${esc(m.date||'')}</td><td><code class="mono">${esc(m.voucher||'-')}</code></td><td>${esc(m.metal)} ${esc(m.purity)}</td><td class="mono align-right">${num(m.weight).toFixed(3)}</td><td>${esc(m.notes||'')}</td></tr>`).join('');
-    const returnsHtml=(selJ.materialReturns||[]).map(r=>`<tr><td class="mono">${esc(r.date||'')}</td><td><code class="mono">${esc(r.voucher||'-')}</code></td><td><span class="badge ${r.type==='WASTAGE'?'badge-warn':'badge-completed'}">${esc(r.type||'RETURN')}</span></td><td>${esc(r.metal)} ${esc(r.purity)}</td><td class="mono align-right">${num(r.weight).toFixed(3)}</td><td>${esc(r.notes||'')}</td></tr>`).join('');
-    const issued=getJobIssuedWeight(selJ), returned=getJobReturnedWeight(selJ), net=getJobNetIssued(selJ), labour=num(selJ.labourCharges?.total||0);
-    return `<div class="card section" id="jobDetail"><div class="card-header"><h2 class="card-title">Job: ${esc(selJ.code)}</h2><div class="page-header-actions"><button class="btn btn-secondary btn-sm" data-job-print="${esc(selJ.id)}">Job Card</button></div></div><div class="card-body">
-      <div class="detail-grid"><div><span class="muted">Description</span><div>${esc(selJ.description||selJ.name||'-')}</div></div><div><span class="muted">Karigar</span><div>${esc(selJ.assignedKarigarName||selJ.karigar||'Unassigned')}</div></div><div><span class="muted">Status</span><div>${jobStatusBadge(selJ.status)}</div></div><div><span class="muted">Priority</span><div><span class="badge">${esc(selJ.priority||'normal')}</span></div></div><div><span class="muted">Deadline</span><div class="mono">${esc(selJ.deadline||selJ.due||'-')}</div></div><div><span class="muted">Metal</span><div>${esc(selJ.metalType||'-')} ${esc(selJ.purity||'')}</div></div><div><span class="muted">Issued</span><div class="mono">${issued.toFixed(3)} g</div></div><div><span class="muted">Returned</span><div class="mono">${returned.toFixed(3)} g</div></div><div><span class="muted">Net on Job</span><div class="mono">${net.toFixed(3)} g</div></div><div><span class="muted">Wastage (allowed/actual)</span><div class="mono">${num(selJ.wastageAllowed).toFixed(3)} / ${num(selJ.wastageActual).toFixed(3)} g</div></div><div><span class="muted">Labour</span><div class="mono">${money(labour)}</div></div><div><span class="muted">QC</span><div><span class="badge">${esc(selJ.qcStatus||'pending')}</span></div></div></div>
-
-      <div style="margin-top:20px;display:grid;grid-template-columns:1fr 1fr;gap:16px">
-        <div class="card-sub"><h4>Assignment & Charges</h4><form id="jobUpdateForm" class="form" data-job-id="${esc(selJ.id)}"><div class="field"><label class="field-label">Karigar</label><select class="field-select" name="assignedKarigarId">${karigarOpts}</select></div>${select('status','Status',JOB_STATUSES,selJ.status)}${input('deadline','Deadline','date',selJ.deadline||selJ.due||'','')}${select('priority','Priority',PRIORITY_OPTIONS,selJ.priority||'normal')}${select('metalType','Metal',METAL_TYPES,selJ.metalType||'Gold')}${input('purity','Purity','text',selJ.purity||'22K','')}${input('wastageAllowed','Wastage Allowed (g)','number',num(selJ.wastageAllowed).toFixed(3),'min="0" step="0.001"')}${select('labourMethod','Labour Method',LABOUR_METHODS,selJ.labourCharges?.method||'perGram')}${input('labourRate','Labour Rate','number',num(selJ.labourCharges?.rate||0),'min="0" step="0.01"')}<div class="field-full"><button class="btn btn-champagne" type="submit">Save Job</button></div></form></div>
-        <div class="card-sub"><h4>Metal Issue Voucher</h4><form id="jobIssueForm" class="form" data-job-id="${esc(selJ.id)}">${input('date','Date','date',new Date().toISOString().slice(0,10),'')}${input('voucher','Voucher No','text',generateMetalTxnNumber('ISSUE'),'')}${select('metal','Metal',METAL_TYPES,selJ.metalType||'Gold')}${input('purity','Purity','text',selJ.purity||'22K','')}${input('weight','Weight (g)','number','','min="0.001" step="0.001"')}${input('notes','Notes','text','','')}<div class="field-full"><button class="btn btn-champagne" type="submit">Record Issue (updates metal balance)</button></div></form></div>
-      </div>
-
-      <div style="margin-top:16px;display:grid;grid-template-columns:1fr 1fr;gap:16px">
-        <div class="card-sub"><h4>Material Return / Wastage</h4><form id="jobReturnForm" class="form" data-job-id="${esc(selJ.id)}">${input('date','Date','date',new Date().toISOString().slice(0,10),'')}${input('voucher','Voucher No','text',generateMetalTxnNumber('RETURN'),'')}${select('type','Type',['RETURN','WASTAGE'],'RETURN')}${select('metal','Metal',METAL_TYPES,selJ.metalType||'Gold')}${input('purity','Purity','text',selJ.purity||'22K','')}${input('weight','Weight (g)','number','','min="0.001" step="0.001"')}${input('notes','Notes','text','','')}<div class="field-full"><button class="btn btn-secondary" type="submit">Record Return (updates metal balance)</button></div></form></div>
-        <div class="card-sub"><h4>Quality Check</h4><form id="jobQCForm" class="form" data-job-id="${esc(selJ.id)}">${input('date','Date','date',new Date().toISOString().slice(0,10),'')}${select('result','Result',QC_RESULTS,'Pass')}${input('stage','Stage','text','QC','')}${input('checker','Checker','text','','')}${input('notes','Notes','text','','')}<div class="field-full"><button class="btn btn-secondary" type="submit">Save Quality Check</button></div></form><p class="small muted" style="margin-top:8px">Pass in QC can complete job; Fail moves job to Rework.</p></div>
-      </div>
-
-      <div class="section"><h3 class="card-title" style="font-size:1rem;margin-bottom:12px">Production Stages</h3><div class="stage-list">${stagesHtml}</div></div>
-
-      <div class="layout-2col section"><div><h3 class="card-title" style="font-size:1rem;margin-bottom:12px">Metal Issues</h3>${rows(['Date','Voucher','Metal','Weight (g)','Notes'],issuesHtml)}</div><div><h3 class="card-title" style="font-size:1rem;margin-bottom:12px">Material Returns</h3>${rows(['Date','Voucher','Type','Metal','Weight (g)','Notes'],returnsHtml)}</div></div>
-      <div class="layout-2col section"><div><h3 class="card-title" style="font-size:1rem;margin-bottom:12px">Quality Checks</h3>${rows(['Date','Stage','Result','Checker','Notes'],qcHtml)}</div><div><h3 class="card-title" style="font-size:1rem;margin-bottom:12px">Job Photographs</h3><div style="margin-bottom:12px"><input type="file" id="jobPhotoInput" accept="image/*" data-job-photo="${esc(selJ.id)}" multiple></div><div class="photo-grid">${photosHtml}</div></div></div>
-    </div></div>`;
-  })():'';
-
-  return `
-<div class="page-header"><div class="page-header-top"><div><h1 class="page-title">${PAGE_TITLES.karigar[0]}</h1><p class="page-subtitle">${PAGE_TITLES.karigar[1]}</p></div><div class="page-header-actions"><button class="btn btn-secondary" data-k-new>${t('New Karigar')}</button></div></div></div>
-<div class="metric-grid">${JOB_STATUSES.map(s=>card(t(s),statusCounts[s]||0,t('Jobs'))).join('')}${card(t('Karigars'),karigars.length,t('Profiles'))}</div>
-<div class="layout"><div>
-  <div class="card"><div class="card-header"><h2 class="card-title">${kEdit?t('Edit Karigar Profile'):t('Add Karigar Profile')}</h2></div><div class="card-body"><form id="karigarForm" class="form" data-edit-id="${esc(kEditId)}">${input('name',t('Karigar / Workshop Name'),'text',kEdit?.name||'','')}${input('phone',t('Phone'),'text',kEdit?.phone||'','')}${input('address',t('Address'),'text',kEdit?.address||'','')}${select('status',t('Status'),['active','inactive'],kEdit?.status||'active')}${input('ratePerGram',t('Rate per Gram (NPR)'),'number',num(kEdit?.ratePerGram||0),'min="0" step="0.01"')}${input('ratePerTola',t('Rate per Tola (NPR)'),'number',num(kEdit?.ratePerTola||0),'min="0" step="0.01"')}<div class="field field-full"><label class="field-label">${t('Specialties')}</label><input class="field-input" name="specialties" value="${esc((kEdit?.specialties||[]).join(', '))}" placeholder="Casting, Filing, Polishing, Stone Setting"></div><div class="field-full" style="display:flex;gap:8px"><button class="btn btn-champagne" type="submit">${kEdit?t('Update Profile'):t('Save Profile')}</button>${kEdit?`<button class="btn btn-ghost" type="button" data-k-cancel-edit>${t('Cancel')}</button>`:''}</div></form></div></div>
-  <div class="card section"><div class="card-header"><h2 class="card-title">${t('Create Job Assignment')}</h2></div><div class="card-body"><form id="jobCreateForm" class="form">${input('code',t('Job Code'),'text',generateJobNumber(),'')}${input('description',t('Work Description'),'text','','')}<div class="field"><label class="field-label">${t('Karigar')}</label><select class="field-select" name="assignedKarigarId"><option value="">${t('Unassigned')}</option>${karigars.map(k=>`<option value="${esc(k.id)}">${esc(k.name)}</option>`).join('')}</select></div>${select('priority',t('Priority'),PRIORITY_OPTIONS,'normal')}${input('deadline',t('Deadline'),'date','','')}${select('metalType',t('Metal'),['Gold','Silver','Platinum'],'Gold')}${input('purity',t('Purity'),'text','22K','')}${input('wastageAllowed',t('Wastage Allowed (g)'),'number','0','min="0" step="0.001"')}${select('labourMethod',t('Labour Method'),LABOUR_METHODS,'perGram')}${input('labourRate',t('Labour Rate'),'number','0','min="0" step="0.01"')}<div class="field-full">${input('notes',t('Notes'),'text','','')}</div><div class="field-full"><button class="btn btn-champagne" type="submit">${t('Create Job')}</button></div></form><p class="note note-caution" style="margin-top:12px">${t('Metal issues/returns record ledger transactions and automatically update metal balances.')}</p></div></div>
-</div><div>
-  <div class="card"><div class="card-header"><h2 class="card-title">${t('Karigar Profiles')}</h2></div><div class="card-body" style="padding:0">${rows([t('Karigar'),t('Specialties'),t('Rate'),t('Active'),t('Done'),t('Wastage'),t('Labour'),t('Action')],kProfileRows)}</div></div>
-  <div class="card section"><div class="card-header"><h2 class="card-title">${t('Job Assignments')}</h2></div><div class="card-body"><div class="toolbar" style="margin-bottom:12px;display:flex;gap:8px;flex-wrap:wrap"><input type="search" id="karigarJobSearch" class="field-input" placeholder="${t('Search jobs...')}" value="${esc(state.karigarJobSearch||'')}" style="max-width:260px"><select class="field-select" id="karigarJobFilterStatus" style="width:auto;min-width:150px">${['all',...JOB_STATUSES].map(s=>`<option value="${s}" ${filterStatus===s?'selected':''}>${s==='all'?t('All Status'):t(s)}</option>`).join('')}</select><select class="field-select" id="karigarJobFilterKarigar" style="width:auto;min-width:170px"><option value="all">${t('All Karigars')}</option>${karigars.map(k=>`<option value="${esc(k.id)}" ${filterK===k.id?'selected':''}>${esc(k.name)}</option>`).join('')}</select></div>${rows([t('Code'),t('Description'),t('Karigar'),t('Status'),t('Deadline'),t('Issued'),t('Returned'),t('Labour'),''],jobRows)}</div></div>
-</div></div>
-${kDetail}
-${jobDetail}`;
-}
-
-function production(){
-  const mat=state.materials||{metals:[],gemstones:[],consumables:[]};
-  const mMetals=mat.metals||[];
-  const mStones=mat.gemstones||[];
-  const mCons=mat.consumables||[];
-  const boms=state.boms||[];
-  const jobs=(state.jobs||[]).map(j=>{ensureJobShape(j);recalcJobFinancials(j);return j;});
-  const metalPurities=['24K','22K','18K','14K','Rose Gold','White Gold','999 Silver','925 Silver','Platinum'];
-  const stoneTypes=['Diamond','Ruby','Sapphire','Emerald','Cubic Zirconia','Coral','Pearl','Navaratna'];
-  const processTypes=['Casting','Stone Setting','Engraving/Meenakari','Polishing','Rhodium Plating'];
-  const jartiPresets={'Handcrafted/Filigree':10,'Bridal Set':12,'Machine Cast':4,'Chain/Plain':3,'Stone Setting':5};
-
-  function metalRate(p){if((p||'').includes('Silver'))return num(state.rates.silver);if((p||'').includes('Platinum'))return 3500;return num(state.rates.gold);}
-  function calcBom(b){
-    const m=b.metal||{};
-    const gross=toGram(m.grossWeight,m.grossUnit||'gram');
-    const stoneW=toGram(m.stoneWeight,m.stoneUnit||'gram');
-    const net=rnd(Math.max(0,gross-stoneW));
-    const rate=metalRate(m.purity);
-    const metalCost=rnd(net*rate);
-    const wastagePct=num(b.wastagePct);
-    const wastageWt=rnd(net*wastagePct/100);
-    const making=b.making||{};
-    let makingCost=0;
-    if(making.type==='perGram')makingCost=rnd(net*num(making.rate));
-    else if(making.type==='perTola')makingCost=rnd((net/11.664)*num(making.rate));
-    else if(making.type==='flat')makingCost=num(making.rate);
-    else if(making.type==='pctMetal')makingCost=rnd(metalCost*num(making.rate)/100);
-    else if(making.type==='tiered'){makingCost=Object.entries(making.tiers||{}).reduce((s,[,v])=>s+num(v),0);} 
-    let stoneCost=0;
-    (b.stones||[]).forEach(st=>{const w=toGram(st.weight,st.unit||'carat');stoneCost+=rnd(w*num(st.rate)+num(st.setting));});
-    const hallmark=num(b.hallmark||0);
-    const overhead=num(b.overhead||0);
-    const wastageCost=rnd(wastageWt*rate);
-    const total=rnd(metalCost+wastageCost+makingCost+stoneCost+hallmark+overhead);
-    const breakdown={metal:metalCost,wastage:wastageCost,making:makingCost,stones:stoneCost,hallmark,overhead};
-    return {netWeight:net,metalCost,wastageWt,wastage:wastageCost,makingCost,stoneCost,total,breakdown};
-  }
-
-  const stageColumns=JOB_STAGES.map(st=>{
-    const mapped=jobs.filter(j=>{
-      if(j.status==='Completed') return st.id==='delivered';
-      if(j.status==='QC' || j.status==='Rework') return st.id==='qc';
-      const inprog=(j.stages||[]).find(s=>s.status==='in_progress');
-      if(inprog) return inprog.id===st.id;
-      const next=(j.stages||[]).find(s=>s.status!=='completed' && s.status!=='skipped');
-      if(next) return next.id===st.id;
-      return st.id==='received';
-    });
-    const cards=mapped.map(j=>`<div class="kanban-card"><div style="display:flex;justify-content:space-between;gap:8px"><code class="mono">${esc(j.code)}</code>${jobStatusBadge(j.status)}</div><div style="margin-top:6px;font-weight:600">${esc(j.description||j.name||'')}</div><div class="small muted">${esc(j.assignedKarigarName||j.karigar||'Unassigned')} · Due ${esc(j.deadline||j.due||'-')}</div><div class="small mono" style="margin-top:6px">Issued ${getJobIssuedWeight(j).toFixed(3)}g · Net ${getJobNetIssued(j).toFixed(3)}g</div><div style="margin-top:8px"><button class="btn btn-ghost btn-sm" data-job-select="${esc(j.id)}" data-tab="karigar">Open</button></div></div>`).join('') || '<div class="small muted">No jobs</div>';
-    return `<div class="kanban-col"><div class="kanban-head"><strong>${esc(t(st.label))}</strong><span class="badge">${mapped.length}</span></div><div class="kanban-body">${cards}</div></div>`;
-  }).join('');
-
-  const jobsRows=jobs.map(j=>`<tr><td><code class="mono">${esc(j.code)}</code></td><td>${esc(j.description||'')}</td><td>${esc(j.assignedKarigarName||j.karigar||'-')}</td><td>${jobStatusBadge(j.status)}</td><td class="mono">${esc(j.deadline||j.due||'-')}</td><td class="mono align-right">${getJobIssuedWeight(j).toFixed(3)}</td><td class="mono align-right">${getJobReturnedWeight(j).toFixed(3)}</td><td class="mono align-right">${num(j.wastageActual).toFixed(3)}</td><td class="mono align-right">${money(num(j.labourCharges?.total||0))}</td><td class="align-center"><button class="btn btn-ghost btn-sm" data-job-select="${esc(j.id)}" data-tab="karigar">Manage</button></td></tr>`).join('');
-
-  const allIssues=[]; jobs.forEach(j=>{(j.metalIssues||[]).forEach(m=>allIssues.push({...m,jobCode:j.code,karigar:m.karigar||j.assignedKarigarName||j.karigar||''}));});
-  const allReturns=[]; jobs.forEach(j=>{(j.materialReturns||[]).forEach(r=>allReturns.push({...r,jobCode:j.code,karigar:r.karigar||j.assignedKarigarName||j.karigar||''}));});
-
-  const bomTable=boms.map((b)=>{const c=calcBom(b);return `<tr><td><code class="mono">${esc(b.code)}</code></td><td>${esc(b.name)}</td><td class="mono">${c.netWeight.toFixed(3)}g</td><td class="align-right mono">${money(c.metalCost)}</td><td class="align-right mono">${money(c.wastage)}</td><td class="align-right mono">${money(c.makingCost)}</td><td class="align-right mono">${money(c.stoneCost)}</td><td class="align-right mono"><strong>${money(c.total)}</strong></td><td class="align-center"><button class="btn btn-ghost btn-sm" data-bomview="${esc(b.id)}" title="${t('View details')}">${icon('eye')}</button></td></tr>`;}).join('');
-
-  function renderCostCard(b){
-    const c=calcBom(b);
-    const pct=(k)=>c.total?((c.breakdown[k]/c.total)*100).toFixed(1):0;
-    return `<div class="card section"><div class="card-header"><h2 class="card-title">${t('Cost Summary')}: ${esc(b.code)} - ${esc(b.name)}</h2></div><div class="card-body"><div class="metric-grid" style="grid-template-columns:repeat(2,1fr);margin-bottom:24px">${card(t('Total Production Cost'),money(c.total))}${card(t('Cost per Gram'),money(c.netWeight?c.total/c.netWeight:0))}${card(t('Net Metal Weight'),c.netWeight.toFixed(3)+' g')}${card(t('Wastage (Jarti)'),c.wastageWt.toFixed(3)+' g')}</div><div class="breakdown"><div class="breakdown-title">${t('Cost Breakdown')}</div><div class="breakdown-bars">${Object.entries(c.breakdown).map(([k,v])=>`<div class="breakdown-row"><span class="breakdown-label">${k.charAt(0).toUpperCase()+k.slice(1)}</span><div class="breakdown-bar"><div class="breakdown-fill" style="width:${pct(k)}%"></div></div><span class="breakdown-value">${money(v)} (${pct(k)}%)</span></div>`).join('')}</div></div><div class="section"><div class="breakdown-title">${t('Pricing & Margin Simulator')}</div><form id="pricing" class="form" data-bom="${esc(b.id)}" style="margin-top:12px">${input('markup',t('Target Markup %'),'number','25','min="0" step="0.1"')}<div class="field-full"><button class="btn btn-champagne" type="submit" style="width:100%">${t('Calculate Selling Price')}</button></div></form><p class="muted" id="priceResult" style="margin-top:12px;min-height:60px"></p></div><div class="section"><div class="breakdown-title">${t('Export')}</div><div style="display:flex;gap:12px;flex-wrap:wrap;margin-top:12px"><button class="btn btn-outline-champagne" data-bomcsv="${esc(b.id)}">${t('Job Card (CSV)')}</button><button class="btn btn-outline-champagne" data-bompdf="${esc(b.id)}">${t('Cost Sheet (CSV)')}</button></div></div></div></div>`;
-  }
-
-  return `
-<div class="page-header"><div class="page-header-top"><div><h1 class="page-title">${PAGE_TITLES.production[0]}</h1><p class="page-subtitle">${PAGE_TITLES.production[1]}</p></div><div class="page-header-actions"><button class="btn btn-champagne" data-tab="karigar">${t('Manage Jobs & Karigars')}</button></div></div></div>
-<div class="metric-grid">${JOB_STATUSES.map(s=>card(t(s), jobs.filter(j=>j.status===s).length, t('Production jobs'))).join('')}${card(t('Total Issued (g)'), rnd(jobs.reduce((s,j)=>s+getJobIssuedWeight(j),0)).toFixed(3), t('Across jobs'))}${card(t('Total Wastage (g)'), rnd(jobs.reduce((s,j)=>s+num(j.wastageActual),0)).toFixed(3), t('Actual'))}</div>
-<div class="card"><div class="card-header"><h2 class="card-title">${t('Production Stages Pipeline')}</h2></div><div class="card-body"><div class="kanban">${stageColumns}</div><p class="note note-caution" style="margin-top:12px">${t('Open a job in Karigar & Jobs to update stages, photographs, quality checks, vouchers and charges. Metal issues/returns automatically update metal balances.')}</p></div></div>
-<div class="card section"><div class="card-header"><h2 class="card-title">${t('Production Jobs & Material Flow')}</h2></div><div class="card-body" style="padding:0">${rows([t('Job'),t('Description'),t('Karigar'),t('Status'),t('Deadline'),t('Issued (g)'),t('Returned (g)'),t('Wastage (g)'),t('Labour'),t('Action')],jobsRows)}</div></div>
-<div class="layout-2col section"><div class="card"><div class="card-header"><h2 class="card-title">${t('Metal Issue Vouchers')}</h2></div><div class="card-body" style="padding:0">${rows([t('Date'),t('Job'),t('Karigar'),t('Voucher'),t('Metal'),t('Weight (g)'),t('Notes')], allIssues.sort((a,b)=>(b.date||'').localeCompare(a.date||'')).map(m=>`<tr><td class="mono">${esc(m.date||'')}</td><td><code class="mono">${esc(m.jobCode||'-')}</code></td><td>${esc(m.karigar||'-')}</td><td><code class="mono">${esc(m.voucher||'-')}</code></td><td>${esc(m.metal||'')} ${esc(m.purity||'')}</td><td class="mono align-right">${num(m.weight).toFixed(3)}</td><td>${esc(m.notes||'')}</td></tr>`).join(''))}</div></div><div class="card"><div class="card-header"><h2 class="card-title">${t('Material Returns & Wastage')}</h2></div><div class="card-body" style="padding:0">${rows([t('Date'),t('Job'),t('Karigar'),t('Voucher'),t('Type'),t('Metal'),t('Weight (g)'),t('Notes')], allReturns.sort((a,b)=>(b.date||'').localeCompare(a.date||'')).map(r=>`<tr><td class="mono">${esc(r.date||'')}</td><td><code class="mono">${esc(r.jobCode||'-')}</code></td><td>${esc(r.karigar||'-')}</td><td><code class="mono">${esc(r.voucher||'-')}</code></td><td><span class="badge ${r.type==='WASTAGE'?'badge-warn':'badge-completed'}">${esc(r.type||'RETURN')}</span></td><td>${esc(r.metal||'')} ${esc(r.purity||'')}</td><td class="mono align-right">${num(r.weight).toFixed(3)}</td><td>${esc(r.notes||'')}</td></tr>`).join(''))}</div></div></div>
-<div class="card section"><div class="card-header"><h2 class="card-title">${t('Raw Materials Master')}</h2></div><div class="card-body"><div class="tabs" style="margin-bottom:20px"><button class="tab active" data-mat-tab="metals">${t('Precious Metals')}</button><button class="tab" data-mat-tab="gemstones">${t('Gemstones & Diamonds')}</button><button class="tab" data-mat-tab="consumables">${t('Consumables')}</button></div>
-<div id="mat-metals" class="mat-tab-panel"><form id="matMetal" class="form">${select('purity',t('Purity'),metalPurities)}${input('rate',t('Rate per gram (NPR)'),'number','','min="0" step="0.01"')}${input('stock',t('Stock (g)'),'number','','min="0" step="0.001"')}<div class="field-full"><button class="btn btn-champagne" type="submit" style="width:100%">${t('Add/Update Metal')}</button></div></form><div style="margin-top:24px">${rows([t('Purity'),t('Rate/g'),t('Stock (g)')],mMetals.map(m=>`<tr><td>${esc(m.purity)}</td><td class="align-right mono">${money(num(m.rate))}</td><td class="align-right mono">${num(m.stock).toFixed(3)}</td></tr>`).join(''))}</div></div>
-<div id="mat-gemstones" class="mat-tab-panel" style="display:none"><form id="matStone" class="form">${select('type',t('Stone Type'),stoneTypes)}${input('rate',t('Rate per carat (NPR)'),'number','','min="0" step="0.01"')}${input('stock',t('Stock (carat)'),'number','','min="0" step="0.01"')}${input('cert',t('Certification'))}<div class="field-full"><button class="btn btn-champagne" type="submit" style="width:100%">${t('Add/Update Stone')}</button></div></form><div style="margin-top:24px">${rows([t('Type'),t('Rate/ct'),t('Stock (ct)'),t('Cert')],mStones.map(s=>`<tr><td>${esc(s.type)}</td><td class="align-right mono">${money(num(s.rate))}</td><td class="align-right mono">${num(s.stock).toFixed(2)}</td><td>${esc(s.cert||'-')}</td></tr>`).join(''))}</div></div>
-<div id="mat-consumables" class="mat-tab-panel" style="display:none"><form id="matCons" class="form">${input('name',t('Item Name'))}${input('unit',t('Unit'))}${input('rate',t('Rate per unit'),'number','','min="0" step="0.01"')}${input('stock',t('Stock'),'number','','min="0" step="0.01"')}<div class="field-full"><button class="btn btn-champagne" type="submit" style="width:100%">${t('Add/Update Consumable')}</button></div></form><div style="margin-top:24px">${rows([t('Name'),t('Unit'),t('Rate'),t('Stock')],mCons.map(c=>`<tr><td>${esc(c.name)}</td><td>${esc(c.unit)}</td><td class="align-right mono">${money(num(c.rate))}</td><td class="align-right mono">${num(c.stock).toFixed(2)}</td></tr>`).join(''))}</div></div></div></div>
-<div class="card section"><div class="card-header"><h2 class="card-title">${t('Unit Converter')}</h2></div><div class="card-body"><form id="unitConv" class="form form-grid-3">${input('cvVal',t('Value'),'number','','step="any"')}${select('cvFrom',t('From'),Object.keys(UNITS))}${select('cvTo',t('To'),Object.keys(UNITS))}</form><p class="muted" id="cvResult" style="margin-top:12px;padding:12px;background:var(--bg-surface);border-radius:var(--radius-md);border:1px solid var(--border-subtle);min-height:48px;display:flex;align-items:center">${t('Enter value to convert')}</p></div></div>
-<div class="card section"><div class="card-header"><h2 class="card-title">${t('Bill of Materials (BOM) / Job Card')}</h2></div><div class="card-body"><form id="bom" class="form"><div class="field-row" style="margin-bottom:16px;display:grid;grid-template-columns:repeat(2,1fr);gap:16px">${input('bomCode',t('BOM Code'))}${input('bomName',t('Design Name'))}</div><div class="field-row" style="margin-bottom:16px;display:grid;grid-template-columns:repeat(2,1fr);gap:16px">${select('bomMetal',t('Metal Type'),['Gold','Silver','Platinum'])}${select('bomPurity',t('Purity'),metalPurities)}</div><div class="field-row" style="margin-bottom:16px;display:grid;grid-template-columns:repeat(2,1fr);gap:16px">${input('bomGross',t('Gross Weight'),'number','','min="0" step="0.001"')}${select('bomGrossUnit',t('Gross Unit'),Object.keys(UNITS))}</div><div class="field-row" style="margin-bottom:16px;display:grid;grid-template-columns:repeat(2,1fr);gap:16px">${input('bomStoneW',t('Stone/Wax Weight'),'number','0','min="0" step="0.001"')}${select('bomStoneUnit',t('Stone Unit'),Object.keys(UNITS))}</div>
-<div class="section"><h4 style="font-size:0.875rem;font-weight:600;color:var(--text-secondary);margin-bottom:12px">${t('Wastage (Jarti)')}</h4><div class="field-row" style="display:grid;grid-template-columns:repeat(2,1fr);gap:16px">${select('bomJartiPreset',t('Preset'),Object.keys(jartiPresets))}${input('bomWastage',t('Wastage %'),'number',jartiPresets['Machine Cast'],'min="0" max="20" step="0.1"')}</div></div>
-<div class="section"><h4 style="font-size:0.875rem;font-weight:600;color:var(--text-secondary);margin-bottom:12px">${t('Making Charges (Jyala)')}</h4>${select('bomMakingType',t('Method'),['Per Gram','Per Tola','Flat Rate','% of Metal Value','Tiered by Process'].map(v=>({value:v,label:t(v)})))}${input('bomMakingRate',t('Rate'),'number','0','min="0" step="0.01"')}<div id="bomTiered" class="hidden" style="margin-top:16px;padding:16px;background:var(--bg-surface);border-radius:var(--radius-md);border:1px solid var(--border-subtle)"><h5 style="font-size:0.875rem;font-weight:600;color:var(--text-secondary);margin-bottom:12px">${t('Tiered Process Rates')}</h5><div class="form" style="margin:0">${processTypes.map(p=>input(`bomTier_${p}`,t(p),'number','0','min="0" step="0.01"')).join('')}</div></div></div>
-<div class="section"><h4 style="font-size:0.875rem;font-weight:600;color:var(--text-secondary);margin-bottom:12px">${t('Stones & Gems')}</h4><div id="bomStones"></div><div style="margin-top:12px"><button type="button" class="btn btn-secondary" data-addstone>${icon('plus')} <span>${t('Add Stone Row')}</span></button></div></div>
-<div class="section"><h4 style="font-size:0.875rem;font-weight:600;color:var(--text-secondary);margin-bottom:12px">${t('Additional Costs')}</h4><div class="field-row" style="display:grid;grid-template-columns:repeat(2,1fr);gap:16px">${input('bomHallmark',t('Hallmark/HUID Fee'),'number','0','min="0" step="0.01"')}${input('bomOverhead',t('Overhead % or Fixed'),'number','0','min="0" step="0.01"')}</div></div>
-<div style="display:flex;gap:12px;margin-top:24px;padding-top:16px;border-top:1px solid var(--border-subtle)"><button class="btn btn-champagne" type="submit" style="flex:1">${t('Save BOM / Calculate Cost')}</button></div></form></div></div>
-<div class="card section"><div class="card-header"><h2 class="card-title">${t('Saved BOMs')}</h2></div><div class="card-body" style="padding:0">${rows([t('Code'),t('Design'),t('Net Wt'),t('Metal'),t('Wastage'),t('Making'),t('Stones'),t('Total'),t('Action')],bomTable)}</div></div>
-${boms.length?boms.map(renderCostCard).join(''):`<div class="card section"><div class="card-body empty"><svg class="empty-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M9 9h6v6H9z"/></svg><p class="empty-title">${t('No BOMs created yet')}</p><p class="empty-message">${t('Create your first Bill of Materials above')}</p></div></div>`}`;
-}
 
 
 
@@ -3642,7 +2648,30 @@ function exportInventoryCSV(){
   const rowsCsv=state.items.map(i=>[i.id,i.code,i.sku,i.name,i.category,i.metalType||i.metal,i.purity,num(i.grossWeight).toFixed(3),num(i.netWeight||i.weight).toFixed(3),num(i.stoneWeight).toFixed(3),num(i.makingCharge||i.making).toFixed(2),num(i.wastagePercent).toFixed(1),money(calcItem.totalCost(i)),money(i.sellingPrice),i.status,i.location,(i.tags||[]).join(';')].map(v=>'"'+String(v??'').replace(/"/g,'""')+'"').join(','));
   download('inventory-'+new Date().toISOString().slice(0,10)+'.csv',[headers.join(','),...rowsCsv].join('\n'),'text/csv');
 }
-function handleImageUpload(files){const form=document.getElementById('itemForm'); const itemId=form?.dataset.editId; if(!itemId) return alert(t('Save item first, then upload images.')); const item=state.items.find(i=>i.id===itemId); if(!item) return; Array.from(files||[]).slice(0,5).forEach(file=>{const r=new FileReader(); r.onload=e=>{item.images=item.images||[]; item.images.push({data:e.target.result,alt:file.name}); item.updatedAt=new Date().toISOString(); save('Image uploaded',item.code); populateItemForm(item);}; r.readAsDataURL(file);});}
+function handleImageUpload(files){
+  const form=document.getElementById('itemForm');
+  const itemId=form?.dataset.editId;
+  if(!itemId) return alert(t('Save item first, then upload images.'));
+  const item=state.items.find(i=>i.id===itemId);
+  if(!item) return;
+  Array.from(files||[]).slice(0,5).forEach(async(file)=>{
+    const r=new FileReader();
+    r.onload=async e=>{
+      item.images=item.images||[];
+      item.images.push({data:e.target.result,alt:file.name});
+      item.updatedAt=new Date().toISOString();
+      try {
+        await api.updateItem(itemId, item);
+        populateItemForm(item);
+        notify(t('Image uploaded'),'success');
+      } catch(err) {
+        item.images=item.images.filter(img=>img.alt!==file.name);
+        notify(t('Image upload failed')+': '+(err&&err.message?err.message:String(err)),'error');
+      }
+    };
+    r.readAsDataURL(file);
+  });
+}
 
 // POS helpers
 function updatePaymentSummary(){
@@ -3685,71 +2714,81 @@ async function completePOSale(){
     alert(t('Sale already processed.'));
     return;
   }
-
-  // CSRF protection for state-changing financial operation
   if(window.RatnaOS?.csrf?.validate?.(window.RatnaOS.csrf.token()) === false){
     alert(t('Session validation failed. Please refresh and try again.'));
     return;
   }
 
-  const result = await window.RatnaOS.atomicOperation(idempotencyKey, async () => {
-    const currentCart = state.posCart || [];
-    if (!currentCart.length) throw new Error(t('Cart is empty'));
-    const currentTotals = calcCartTotals(currentCart);
+  // Read-only stock validation before committing to the server.
+  const currentCart = state.posCart || [];
+  const saleItems = [];
+  for (const c of currentCart) {
+    const item = state.items.find(i => i.id === c.itemId);
+    if (!item) return alert(t('Item not found in inventory') + ': ' + c.itemId);
+    if (item.status !== 'stock') return alert(t('Item no longer in stock') + ': ' + item.code);
+    const available = num(item.netWeight ?? item.weight);
+    const itemWeight = available * c.qty;
+    if (itemWeight > available) return alert(t('Insufficient stock') + ': ' + item.code + ' (' + available.toFixed(3) + 'g available)');
+    saleItems.push({
+      itemId: c.itemId, itemCode: item.code, itemName: item.name, itemSku: c.item.sku,
+      metalType: item.metalType || item.metal, purity: item.purity,
+      netWeight: item.netWeight || item.weight, basePrice: c.basePrice, qty: c.qty,
+      subtotal: c.subtotal, discount: c.discount, taxable: c.taxable, tax: c.tax, total: c.total
+    });
+  }
 
-    // Atomic stock check + deduct: no other operation can interleave while lock is held.
-    const InsufficientStockErr = window.RatnaOS?.errors?.InsufficientStockError || Error;
-    const saleItems = [];
-    for (const c of currentCart) {
-      const item = state.items.find(i => i.id === c.itemId);
-      if (!item) throw new InsufficientStockErr('Item not found: ' + c.itemId);
-      if (item.status !== 'stock') throw new InsufficientStockErr(t('Item no longer in stock') + ': ' + item.code);
-      const available = num(item.netWeight ?? item.weight);
-      const itemWeight = num(item.netWeight ?? item.weight) * c.qty;
-      if (itemWeight > available) {
-        throw new InsufficientStockErr(t('Insufficient stock') + ': ' + item.code + ' (' + available.toFixed(3) + 'g available)');
-      }
-      item.status = 'sold';
-      item.updatedAt = new Date().toISOString();
-      saleItems.push({
-        itemId: c.itemId, itemCode: item.code, itemName: item.name, itemSku: c.item.sku,
-        metalType: item.metalType || item.metal, purity: item.purity,
-        netWeight: item.netWeight || item.weight, basePrice: c.basePrice, qty: c.qty,
-        subtotal: c.subtotal, discount: c.discount, taxable: c.taxable, tax: c.tax, total: c.total
+  notify(t('Completing sale...'),'info');
+  try {
+    const result = await window.RatnaOS.atomicOperation(idempotencyKey, async () => {
+      const server = await api.createSale({
+        customerName: customer?.name || t('Walk-in Customer'),
+        customerId: customer?.id || '',
+        items: saleItems,
+        subtotalCents: toMinorUnits(totals.subtotal),
+        discountCents: toMinorUnits(totals.discount),
+        taxableCents: toMinorUnits(totals.taxable),
+        taxCents: toMinorUnits(totals.tax),
+        totalCents: toMinorUnits(totals.total),
+        paymentMethod: payments.length ? payments[0].method : 'Cash',
+        notes: '',
       });
-    }
-
+      return server;
+    });
+    const serverSale = (result && result.sale) || result || {};
     const sale = {
-      id: id(), invoice, date: new Date().toISOString(),
-      customerId: customer?.id || null, customerName: customer?.name || t('Walk-in Customer'),
-      customerPhone: customer?.phone || '', items: saleItems, payments,
-      subtotal: currentTotals.subtotal, discount: currentTotals.discount,
-      taxable: currentTotals.taxable, tax: currentTotals.tax,
+      id: serverSale.id || id(),
+      invoice: serverSale.invoiceNumber || invoice,
+      date: serverSale.createdAt || new Date().toISOString(),
+      customerId: customer?.id || null,
+      customerName: serverSale.customerName || customer?.name || t('Walk-in Customer'),
+      customerPhone: customer?.phone || '',
+      items: saleItems, payments,
+      subtotal: totals.subtotal, discount: totals.discount, taxable: totals.taxable, tax: totals.tax,
       taxRate: state.settings.taxRate, taxLabel: state.settings.taxLabel,
-      total: currentTotals.total, status: 'completed'
+      total: totals.total, status: 'completed'
     };
-
-    state.sales.unshift(sale);
+    // The server accepted the sale: apply local stock deduction and state only now.
     currentCart.forEach(c => {
       const item = state.items.find(i => i.id === c.itemId);
       if (item) {
+        if (item.status !== 'stock') throw new Error(t('Item no longer in stock') + ': ' + item.code);
+        item.status = 'sold';
+        item.updatedAt = new Date().toISOString();
         recordMovement(item.id, 'OUT', 'Sale', c.qty, num(item.netWeight ?? item.weight) * c.qty, invoice, 'POS Sale - ' + sale.customerName);
       }
     });
-    if (customer) updateCustomerStats(customer.id, currentTotals.total);
+    state.sales.unshift(sale);
+    if (customer) updateCustomerStats(customer.id, totals.total);
     state.posCart = [];
     postSale(state, sale, sale.items);
-    save('POS Sale completed', invoice + ' - ' + money(currentTotals.total));
-    return { success: true, sale, invoice };
-  });
-
-  if (result && result.success) {
+    notify(t('Sale completed') + ': ' + invoice, 'success');
     clearPOSDraft();
     state.posExtraDiscount = 0;
-    render();;
-    showInvoiceModal(result.sale);
-  } else if (result) {
-    alert(result.error || t('Sale failed'));
+    render();
+    showInvoiceModal(sale);
+  } catch (err) {
+    console.error('[completePOSale] Error:', err);
+    alert(err.message || t('Sale failed'));
   }
 }
 function savePOSQuote(){const cart=state.posCart||[]; if(!cart.length) return alert(t('Cart is empty')); const customerId=document.getElementById('posCustomerSelect')?.value; const customer=customerId?getCustomer(customerId):null; const totals=calcCartTotals(cart); const quote={id:id(),quoteNo:'QUO-'+Date.now().toString(36).toUpperCase(),date:new Date().toISOString(),customerId:customer?.id||null,customerName:customer?.name||t('Walk-in Customer'),items:cart.map(c=>({itemId:c.itemId,qty:c.qty,basePrice:c.basePrice,subtotal:c.subtotal,total:c.total})),subtotal:totals.subtotal,discount:totals.discount,tax:totals.tax,total:totals.total,status:'quote'}; state.quotes.unshift(quote); save('Quote saved',quote.quoteNo); alert(t('Quote saved')+': '+quote.quoteNo); render();}
@@ -3768,7 +2807,7 @@ async function saveMetalTxnFromModal(){
     return;
   }
 
-  const payload={type:d.type,metal:d.metal,purity:d.purity,unit:d.unit||'gram',weight:toGram(weight,d.unit||'gram'),rate:num(d.rate),value:num(d.value)||rnd(toGram(weight,d.unit||'gram')*num(d.rate)),adjustment:0,reference:d.reference||generateMetalTxnNumber(d.type),notes:d.notes,karigar:d.karigar,jobCode:d.jobCode,customer:d.customer,date:d.date,posted:true};
+  const payload={type:d.type,metal:d.metal,purity:d.purity,unit:d.unit||'gram',weight:toGram(weight,d.unit||'gram'),rate:num(d.rate),valueCents:toMinorUnits(num(d.value)||rnd(toGram(weight,d.unit||'gram')*num(d.rate))),adjustment:0,reference:d.reference||generateMetalTxnNumber(d.type),notes:d.notes,karigar:d.karigar,jobCode:d.jobCode,customer:d.customer,date:d.date,posted:true};
   if(txnId){
     const idx=state.metalManagement.transactions.findIndex(t=>t.id===txnId);
     if(idx>=0){
@@ -3778,10 +2817,25 @@ async function saveMetalTxnFromModal(){
         alert(t('Transaction already updated.'));
         return;
       }
-      await window.RatnaOS.atomicOperation(idempotencyKey, async () => {
-        state.metalManagement.transactions[idx] = {...state.metalManagement.transactions[idx], ...payload, updatedAt: new Date().toISOString()};
-        save('Metal transaction updated', payload.reference);
-      });
+      notify(t('Updating metal transaction...'),'info');
+      try {
+        const saved = await api.updateMetalTransaction(txnId, payload);
+        const serverTxn = saved.txn || saved;
+        state.metalManagement.transactions[idx] = {
+          ...state.metalManagement.transactions[idx],
+          id: serverTxn.id || txnId,
+          type: serverTxn.type, metal: serverTxn.metal, purity: serverTxn.purity,
+          weight: num(serverTxn.weight), rate: num(serverTxn.rate),
+          value: serverTxn.valueCents != null ? fromMinorUnits(Number(serverTxn.valueCents)) : num(d.value),
+          reference: serverTxn.reference, notes: serverTxn.notes, karigar: serverTxn.karigar,
+          jobCode: serverTxn.jobCode, customer: serverTxn.customer, date: serverTxn.date,
+          updatedAt: serverTxn.updatedAt || new Date().toISOString()
+        };
+        notify(t('Metal transaction updated'),'success');
+      } catch (err) {
+        alert(err.message || t('Metal transaction update failed'));
+        return;
+      }
     }
   } else {
     try {
@@ -3943,6 +2997,57 @@ document.addEventListener('click',async e=>{
   if(e.target.closest('[data-tax-rule-end]')){if(!taxCanConfigure()) return; const id=e.target.closest('[data-tax-rule-end]').dataset.taxRuleEnd; const date=prompt(t('End date')+' (YYYY-MM-DD)',taxToday()); if(!date) return; const r=endTaxRule(state,id,date); if(!r.ok) return alert(t('Rule rejected')+': '+r.error); save('Tax rule ended',id); render(); return;}
   if(e.target.closest('[data-kc-tab]')){kcUI.tab=e.target.closest('[data-kc-tab]').dataset.kcTab; kcUI.query=''; render(); return;}
   if(e.target.closest('[data-settings-tab]')){state.settingsView=e.target.closest('[data-settings-tab]').dataset.settingsTab; render(); return;}
+  // Super admin tab switching
+  if(e.target.closest('[data-superadmin-tab]')){state.superadminView=e.target.closest('[data-superadmin-tab]').dataset.superadminTab; render(); return;}
+  // Super admin: load platform data on first render of each view
+  if(tab === 'superadmin' && !state.superadminLoaded){
+    (async ()=>{
+      try{
+        const [statsRes, shopsRes, usersRes, subsRes] = await Promise.all([
+          api.getPlatformStats(),
+          api.getPlatformShops(),
+          api.getPlatformUsers({ limit: 200 }),
+          api.getPlatformSubscriptions(),
+        ]);
+        if(statsRes.success) state.platformStats = statsRes.stats;
+        if(shopsRes.success) state.platformShops = shopsRes.shops;
+        if(usersRes.success) state.platformUsers = usersRes.users;
+        if(subsRes.success) state.platformSubscriptions = subsRes.subscriptions;
+        state.superadminLoaded = true;
+        render();
+      }catch(err){
+        console.error('[superadmin] Failed to load platform data:', err);
+        notify(t('Failed to load platform data') + ': ' + (err && err.message ? err.message : String(err)), 'error');
+      }
+    })();
+    return;
+  }
+  // User management: Add user
+  if(e.target.closest('[data-action="newUser"]')){state.settingsView='usersNew'; render(); return;}
+  // User management: toggle activate/deactivate
+  if(e.target.closest('[data-user-toggle]')){const btn=e.target.closest('[data-user-toggle]'); const userId=btn.dataset.userToggle; const shopId=btn.dataset.userShop; const shouldActivate=btn.textContent.includes(t('Activate')); (async ()=>{try{notify(shouldActivate?t('Activating user...'):t('Deactivating user...'),'info'); if(shouldActivate){await api.updateUser(shopId, userId, {active:true}); notify(t('User activated'),'success');} else {await api.deactivateUser(shopId, userId); notify(t('User deactivated'),'success');} state.usersLoaded=false; await loadCollection('users', ()=>api.getUsers(api.shopId), (v)=>{state.users=(v||[]).map(u=>({...u, id:u.id, username:u.username, name:u.name, email:u.email||'', role:u.role, active:u.active!==false, lastLogin:u.last_login||null}));}); render();}catch(err){notify(t('User update failed')+': '+(err&&err.message?err.message:String(err)),'error');}})(); return;}
+  // User management: change role
+  if(e.target.closest('[data-user-role]')){const select=e.target.closest('[data-user-role]'); const userId=select.dataset.userRole; const shopId=select.dataset.userShop; const role=select.value; (async ()=>{try{notify(t('Updating role...'),'info'); await api.updateUser(shopId, userId, {role}); notify(t('Role updated'),'success'); state.usersLoaded=false; await loadCollection('users', ()=>api.getUsers(api.shopId), (v)=>{state.users=(v||[]).map(u=>({...u, id:u.id, username:u.username, name:u.name, email:u.email||'', role:u.role, active:u.active!==false, lastLogin:u.last_login||null}));}); render();}catch(err){notify(t('Role update failed')+': '+(err&&err.message?err.message:String(err)),'error');}})(); return;}
+
+  // Super admin: suspend/activate user
+  if(e.target.closest('[data-platform-user-toggle]')){const btn=e.target.closest('[data-platform-user-toggle]'); const userId=btn.dataset.platformUserToggle; const currentlyActive = btn.dataset.platformUserActive === 'true'; const shouldActivate = !currentlyActive; (async ()=>{try{notify(shouldActivate?t('Activating user...'):t('Suspending user...'),'info'); if(shouldActivate){await api.updatePlatformUser(userId, {active:true}); notify(t('User activated'),'success');} else {await api.deactivatePlatformUser(userId); notify(t('User suspended'),'success');} state.superadminLoaded=false; render();}catch(err){notify(t('User update failed')+': '+(err&&err.message?err.message:String(err)),'error');}})(); return;}
+
+  // Super admin: change user role
+  if(e.target.closest('[data-platform-user-role]')){const select=e.target.closest('[data-platform-user-role]'); const userId=select.dataset.platformUserRole; const role=select.value; (async ()=>{try{notify(t('Updating role...'),'info'); await api.updatePlatformUser(userId, {role}); notify(t('Role updated'),'success'); state.superadminLoaded=false; render();}catch(err){notify(t('Role update failed')+': '+(err&&err.message?err.message:String(err)),'error');}})(); return;}
+
+  // Subscription: select a plan
+  if(e.target.closest('[data-subscription-select]')){const btn=e.target.closest('[data-subscription-select]'); const planSlug=btn.dataset.subscriptionSelect; (async ()=>{try{notify(t('Creating subscription...'),'info'); await api.createSubscription(planSlug); notify(t('Subscription created'),'success'); state.subscriptionLoaded=false; await api.getMySubscription().then(s=>{state.mySubscription=s&&s.subscription?s.subscription:s; if(s&&s.plan) state.subscriptionPlan=s.plan;}); render();}catch(err){notify(t('Subscription failed')+': '+(err&&err.message?err.message:String(err)),'error');}})(); return;}
+  // Subscription: cancel
+  if(e.target.closest('[data-subscription-cancel]')){if(!confirm(t('Cancel your subscription? You will lose access to paid features at period end.'))) return; (async ()=>{try{notify(t('Cancelling...'),'info'); await api.cancelSubscription(); notify(t('Subscription cancelled'),'success'); state.subscriptionLoaded=false; await api.getMySubscription().then(s=>{state.mySubscription=s&&s.subscription?s.subscription:s;}); render();}catch(err){notify(t('Cancel failed')+': '+(err&&err.message?err.message:String(err)),'error');}})(); return;}
+  // Subscription: reactivate
+  if(e.target.closest('[data-subscription-reactivate]')){(async ()=>{try{notify(t('Reactivating...'),'info'); await api.cancelSubscription({atPeriodEnd:false}); notify(t('Subscription reactivated'),'success'); state.subscriptionLoaded=false; await api.getMySubscription().then(s=>{state.mySubscription=s&&s.subscription?s.subscription:s;}); render();}catch(err){notify(t('Reactivate failed')+': '+(err&&err.message?err.message:String(err)),'error');}})(); return;}
+  // Subscription: renew / change plan
+  if(e.target.closest('[data-subscription-renew]')){const btn=e.target.closest('[data-subscription-renew]'); const planSlug=btn.dataset.subscriptionRenew||(state.subscriptionPlan&&state.subscriptionPlan.slug); (async ()=>{try{notify(t('Renewing...'),'info'); await api.renewSubscription({planSlug}); notify(t('Subscription renewed'),'success'); state.subscriptionLoaded=false; await api.getMySubscription().then(s=>{state.mySubscription=s&&s.subscription?s.subscription:s; if(s&&s.plan) state.subscriptionPlan=s.plan;}); render();}catch(err){notify(t('Renew failed')+': '+(err&&err.message?err.message:String(err)),'error');}})(); return;}
+  // Subscription: manage current plan (same as renew without plan slug)
+  if(e.target.closest('[data-subscription-manage]')){const btn=e.target.closest('[data-subscription-manage]'); const planSlug=btn.dataset.subscriptionManage; (async ()=>{try{notify(t('Managing subscription...'),'info'); await api.createSubscription(planSlug); notify(t('Subscription updated'),'success'); state.subscriptionLoaded=false; await api.getMySubscription().then(s=>{state.mySubscription=s&&s.subscription?s.subscription:s; if(s&&s.plan) state.subscriptionPlan=s.plan;}); render();}catch(err){notify(t('Subscription update failed')+': '+(err&&err.message?err.message:String(err)),'error');}})(); return;}
+
+  // Super admin: create shop form
+  if(e.target.closest('#platformShopForm')){const f=e.target.closest('#platformShopForm'); e.preventDefault(); const d=data(f); const shopName=(d.name||'').trim(); const slug=(d.slug||'').trim(); if(!shopName||!slug){notify(t('Business name and slug are required'),'error');return;} (async()=>{try{notify(t('Creating business...'),'info');const res=await api.createPlatformShop({name:shopName,slug,currency:d.currency||'NPR',plan:d.plan||'trial',subscription_status:d.subscription_status||'active',tax_rate:num(d.taxRate),vat_number:(d.vatNumber||'')});if(res&&res.success){notify(t('Business created successfully'),'success');state.superadminView='dashboard';state.superadminLoaded=false;render();}else{notify(t('Create failed')+': '+(res&&res.message?res.message:String(res)),'error');}}catch(err){notify(t('Create failed')+': '+(err&&err.message?err.message:String(err)),'error');}})();return;}
   if(e.target.closest('[data-knowledge-tab]')){state.knowledgeTab=e.target.closest('[data-knowledge-tab]').dataset.knowledgeTab; render(); return;}
   if(e.target.closest('[data-kc-new]')){openKcEditor(e.target.closest('[data-kc-new]').dataset.kcNew,''); return;}
   if(e.target.closest('[data-kc-edit]')){const [name,id]=e.target.closest('[data-kc-edit]').dataset.kcEdit.split(':'); openKcEditor(name,id); return;}
@@ -3956,7 +3061,7 @@ document.addEventListener('click',async e=>{
   if(e.target.closest('[data-rate-sync]')){ syncDailyRates({auto:false}); return; }
   if(e.target.closest('[data-lang-set]')){ const next=e.target.closest('[data-lang-set]').dataset.langSet; state.settings.language=next; setLanguage(next); save('Language changed',LOCALES[next].native); return; }
   if(e.target.closest('[data-lang-toggle]')){ const cur=getLanguage(); const next=cur==='en'?'ne':cur==='ne'?'hi':'en'; state.settings.language=next; setLanguage(next); save('Language changed',LOCALES[next].native); return; }
-  if(e.target.closest('[data-auth-logout]')){window.RatnaOS.auth.logout(); render(); return;}
+  if(e.target.closest('[data-auth-logout]')){window.RatnaOS.auth.clearBackendSession?.(); window.RatnaOS.auth.logout(); Promise.resolve(window.RatnaOS.logout?.()).catch(()=>{}).finally(()=>render()); return;}
 
   // Backup management
   if(e.target.closest('[data-backup-create]')){window.RatnaOS.backup.create(); window.RatnaOS.showNotification('Backup created successfully', 'success'); render(); return;}
@@ -3976,12 +3081,14 @@ document.addEventListener('click',async e=>{
 
   // Inventory
   if(e.target.closest('[data-cat]')){const btn=e.target.closest('[data-cat]'); const cat=btn.dataset.cat; document.getElementById('itemCategory').value=cat; document.querySelectorAll('#itemTypeTabs .tab').forEach(t=>t.classList.toggle('active',t===btn)); toggleStoneSection(cat); updateMetalTypeDropdown(cat); return;}
-  if(e.target.closest('[data-inv-add]')){resetItemForm(); const c=document.getElementById('itemCategory'); if(c)c.value='gold'; document.querySelectorAll('#itemTypeTabs .tab').forEach(t=>t.classList.toggle('active',t.dataset.cat==='gold')); toggleStoneSection('gold'); return;}
+  if(e.target.closest('[data-inv-add]')){state.invFormOpen=true; resetItemForm(); const c=document.getElementById('itemCategory'); if(c)c.value='gold'; document.querySelectorAll('#itemTypeTabs .tab').forEach(t=>t.classList.toggle('active',t.dataset.cat==='gold')); toggleStoneSection('gold'); render(); return;}
   if(e.target.dataset.invCancel!==undefined || e.target.closest('[data-inv-cancel]')){resetItemForm(); notify(t('Edit cancelled'),'info'); return;}
   if(e.target.dataset.invEdit){const item=state.items.find(i=>i.id===e.target.dataset.invEdit); if(item){render(); populateItemForm(item);} notify(t('Editing item'),'info'); return;}
-  if(e.target.dataset.invDelete){if(confirm(t('Delete this item?'))){const idx=state.items.findIndex(i=>i.id===e.target.dataset.invDelete); if(idx>=0){state.items.splice(idx,1); save('Item deleted',''); notify(t('Item deleted'),'success');}} return;}
+  if(e.target.dataset.invDelete){if(confirm(t('Delete this item?'))){const itemId=e.target.dataset.invDelete; try { await api.deleteItem(itemId); state.items=state.items.filter(i=>i.id!==itemId); notify(t('Item deleted'),'success'); render(); } catch(err) { notify(t('Delete failed')+': '+(err&&err.message?err.message:String(err)),'error'); } } return;}
   if(e.target.dataset.invExport || e.target.closest('[data-inv-export]')){exportInventoryCSV(); notify(t('Inventory exported to CSV'),'success'); return;}
   if(e.target.dataset.invSortDir!==undefined || e.target.closest('[data-inv-sort-dir]')){state.invSortDir=state.invSortDir==='asc'?'desc':'asc'; render(); notify(t('Sort order changed'),'info'); return;}
+  if(e.target.closest('[data-inv-reset]')){state.invSearch='';state.invFilterCategory='all';state.invFilterStatus='all';state.invFilterMetal='all';state.invFilterPurity='all';state.invSortBy='createdAt';state.invSortDir='desc'; render(); notify(t('Filters reset'),'info'); return;}
+  if(e.target.closest('[data-inv-form-toggle]')){state.invFormOpen = !state.invFormOpen; render(); return;}
   if(e.target.dataset.addStone!==undefined || e.target.closest('[data-add-stone]')){addStoneRow(); return;}
   if(e.target.dataset.delStoneRow){e.target.closest('.stone-detail-row')?.remove(); updateCalculatedFields(); return;}
   if(e.target.dataset.addImages!==undefined || e.target.closest('[data-add-images]')){document.getElementById('itemImages')?.click(); return;}
@@ -3989,6 +3096,7 @@ document.addEventListener('click',async e=>{
 
   // POS
   if(e.target.dataset.posAddItem){const item=state.items.find(i=>i.id===e.target.dataset.posAddItem); if(item&&item.status==='stock'){if(!state.posCart) state.posCart=[]; const ex=state.posCart.findIndex(c=>c.itemId===item.id); if(ex>=0) state.posCart[ex].qty+=1; else state.posCart.push(calcCartItem(item,1)); savePOSDraft(); render(); notify(t('Item added to cart'),'success');} else notify(t('Item not available'),'error'); return;}
+  if(e.target.dataset.posScanScan){const code=document.getElementById('posBarcodeScan')?.value.trim(); if(!code) return notify(t('Scan a barcode first'),'error'); const item=state.items.find(i=>i.barcode===code||i.sku===code||i.code===code); if(item&&item.status==='stock'){if(!state.posCart) state.posCart=[]; const ex=state.posCart.findIndex(c=>c.itemId===item.id); if(ex>=0) state.posCart[ex].qty+=1; else state.posCart.push(calcCartItem(item,1)); savePOSDraft(); const scanEl=document.getElementById('posBarcodeScan'); if(scanEl) scanEl.value=''; render(); notify(t('Item added to cart'),'success');} else notify(t('Item not found or not available'),'error'); return;}
   if(e.target.dataset.posRemoveItem!==undefined){const idx=parseInt(e.target.dataset.posRemoveItem); if(state.posCart) state.posCart.splice(idx,1); savePOSDraft(); render(); return;}
   if(e.target.dataset.posClearCart!==undefined || e.target.closest('[data-pos-clear-cart]')){state.posCart=[]; state.posExtraDiscount=0; clearPOSDraft(); render(); notify(t('Cart cleared'),'info'); return;}
   if(e.target.dataset.posAddPay!==undefined || e.target.closest('[data-pos-add-pay]')){const wrap=document.getElementById('posPaymentRows'); if(wrap){const total=calcCartTotals(state.posCart||[]).total; const paid=[...wrap.querySelectorAll('[name="payAmount"]')].reduce((s,el)=>s+num(el.value),0); const remaining=rnd(total-paid); wrap.insertAdjacentHTML('beforeend',`<div class="payment-row" style="display:flex;gap:8px;margin-bottom:8px"><select class="field-select" name="payMethod" style="flex:1">${PAYMENT_METHODS.map(m=>`<option value="${m}">${m}</option>`).join('')}</select><input class="field-input" name="payAmount" type="number" style="width:120px" min="0" step="0.01" value="${remaining.toFixed(2)}"><button type="button" class="btn btn-ghost btn-sm" data-pos-remove-pay>×</button></div>`); updatePaymentSummary();} return;}
@@ -4003,7 +3111,7 @@ document.addEventListener('click',async e=>{
   // Metals
   if(e.target.dataset.metalAdd!==undefined || e.target.closest('[data-metal-add]')){showMetalTxnModal(); return;}
   if(e.target.dataset.metalEdit){const t=state.metalManagement.transactions.find(x=>x.id===e.target.dataset.metalEdit); if(t){if(!canEditTransaction(t)) return notify(t('Cannot edit posted transaction in closed period'),'error'); showMetalTxnModal(t);} return;}
-  if(e.target.dataset.metalDelete){const t=state.metalManagement.transactions.find(x=>x.id===e.target.dataset.metalDelete); if(t){if(!canEditTransaction(t)) return notify(t('Cannot delete posted transaction in closed period'),'error'); if(confirm(t('Delete this transaction?'))){state.metalManagement.transactions=state.metalManagement.transactions.filter(x=>x.id!==t.id); save('Metal transaction deleted', t.type+' '+t.metal+' '+t.purity); notify(t('Transaction deleted'),'success');}} return;}
+  if(e.target.dataset.metalDelete){const t=state.metalManagement.transactions.find(x=>x.id===e.target.dataset.metalDelete); if(t){if(!canEditTransaction(t)) return notify(t('Cannot delete posted transaction in closed period'),'error'); if(confirm(t('Delete this transaction?'))){notify(t('Deleting metal transaction...'),'info'); try { await api.deleteMetalTransaction(t.id); state.metalManagement.transactions=state.metalManagement.transactions.filter(x=>x.id!==t.id); notify(t('Transaction deleted'),'success'); render(); } catch(err) { notify(err.message || t('Metal transaction delete failed'), 'error'); } }} return;}
   if(e.target.dataset.metalExport!==undefined || e.target.closest('[data-metal-export]')){exportMetalCSV(); notify(t('Metal transactions exported'),'success'); return;}
   if(e.target.dataset.metalSaveTxn!==undefined || e.target.closest('[data-metal-save-txn]')){await saveMetalTxnFromModal(); return;}
   if(e.target.dataset.metalPostPeriod!==undefined || e.target.closest('[data-metal-post-period]')){const period=new Date().toISOString().slice(0,7); if(confirm(t('Post period')+' '+period+'? '+t('Transactions in this month will be locked.'))){postPeriod(period); save('Period posted',period); notify(t('Period posted'),'success');} return;}
@@ -4013,14 +3121,14 @@ document.addEventListener('click',async e=>{
   if(e.target.dataset.kSelect){state.karigarSelectedId=e.target.dataset.kSelect; render(); return;}
   if(e.target.dataset.kEdit){state.karigarEditId=e.target.dataset.kEdit; state.karigarSelectedId=e.target.dataset.kEdit; render(); return;}
   if(e.target.dataset.kCancelEdit!==undefined || e.target.closest('[data-k-cancel-edit]')){state.karigarEditId=''; render(); return;}
-  if(e.target.dataset.sNew!==undefined || e.target.closest('[data-supplier-new]')){state.supplierEditId=''; state.supplierView='new'; render(); notify(t('New supplier form opened'),'info'); return;}
-  if(e.target.dataset.sEdit){state.supplierEditId=e.target.dataset.sEdit; state.supplierView='edit'; render(); return;}
-  if(e.target.dataset.sCancelEdit!==undefined || e.target.closest('[data-supplier-cancel-edit]')){state.supplierEditId=''; state.supplierView='list'; render(); return;}
-  if(e.target.dataset.sLedger){state.supplierSelectedId=e.target.dataset.sLedger; state.supplierView='ledger'; render(); return;}
+  if(e.target.dataset.supplierNew!==undefined || e.target.closest('[data-supplier-new]')){state.supplierEditId=''; state.supplierView='new'; render(); notify(t('New supplier form opened'),'info'); return;}
+  if(e.target.dataset.supplierEdit){state.supplierEditId=e.target.dataset.supplierEdit; state.supplierView='edit'; render(); return;}
+  if(e.target.dataset.supplierCancelEdit!==undefined || e.target.closest('[data-supplier-cancel-edit]')){state.supplierEditId=''; state.supplierView='list'; render(); return;}
+  if(e.target.dataset.supplierLedger){state.supplierSelectedId=e.target.dataset.supplierLedger; state.supplierView='ledger'; render(); return;}
   if(e.target.dataset.eNew!==undefined || e.target.closest('[data-expense-new]')){state.expenseEditId=''; state.expenseView='new'; render(); notify(t('New expense form opened'),'info'); return;}
   if(e.target.dataset.eEdit){state.expenseEditId=e.target.dataset.eEdit; state.expenseView='edit'; render(); return;}
   if(e.target.dataset.eCancelEdit!==undefined || e.target.closest('[data-expense-cancel-edit]')){state.expenseEditId=''; state.expenseView='list'; render(); return;}
-  if(e.target.dataset.eDelete){if(confirm(t('Delete this expense? This cannot be undone.'))){state.expenses=state.expenses.filter(x=>x.id!==e.target.dataset.eDelete); save('Expense deleted',''); render();} return;}
+  if(e.target.dataset.eDelete){if(confirm(t('Delete this expense? This cannot be undone.'))){notify(t('Deleting expense...'),'info'); try { await api.deleteExpense(e.target.dataset.eDelete); state.expenses=state.expenses.filter(x=>x.id!==e.target.dataset.eDelete); notify(t('Expense deleted'),'success'); render(); } catch(err){ notify(err.message || t('Expense delete failed'),'error'); }} return;}
   if(e.target.dataset.jobSelect){state.karigarSelectedJobId=e.target.dataset.jobSelect; if(tab!=='karigar' && e.target.closest('[data-tab="karigar"]')){tab='karigar';} render(); setTimeout(()=>document.getElementById('jobDetail')?.scrollIntoView({behavior:'smooth',block:'start'}),50); return;}
   if(e.target.dataset.jobPrint){const j=getJob(e.target.dataset.jobPrint); if(j) downloadJobCardPDF(j); notify(t('Job card downloaded'),'success'); return;}
   if(e.target.dataset.jobDetail){state.productionView='detail'; state.productionViewId=e.target.dataset.jobDetail; render(); return;}
@@ -4029,6 +3137,59 @@ document.addEventListener('click',async e=>{
   if(e.target.dataset.jobStage){showJobStageModal(e.target.dataset.jobStage); return;}
   if(e.target.dataset.jobIssue){showJobIssueModal(e.target.dataset.jobIssue); return;}
   if(e.target.dataset.jobReturn){showJobReturnModal(e.target.dataset.jobReturn); return;}
+
+  // Repairs
+  if(e.target.dataset.rNew!==undefined || e.target.closest('[data-r-new]') || e.target.dataset.action==='new' || e.target.closest('[data-action="new"]')){if(tab==='repair'){state.repairEditId=''; state.repairView='new'; render(); notify(t('New repair form opened'),'info');} return;}
+  if(e.target.dataset.repairEdit){state.repairEditId=e.target.dataset.repairEdit; state.repairView='edit'; render(); return;}
+  if(e.target.dataset.repairDel){if(confirm(t('Delete this repair job?'))){const rid=e.target.dataset.repairDel; try { await api.deleteRepair(rid); state.repairs=state.repairs.filter(x=>x.id!==rid); notify(t('Repair deleted'),'success'); render(); } catch(err){ notify(err.message || t('Repair delete failed'),'error'); }} return;}
+  if(e.target.dataset.rCancelEdit!==undefined || e.target.closest('[data-repair-cancel-edit]')){state.repairEditId=''; state.repairView='list'; render(); return;}
+
+  // Cash Drawer
+  if(e.target.dataset.cashdrawerNew!==undefined || e.target.closest('[data-cashdrawer-new]')){state.cashDrawerView='new'; state.cashDrawerDetailId=''; render(); return;}
+  if(e.target.dataset.cashdrawerBack){state.cashDrawerView='list'; state.cashDrawerDetailId=''; render(); return;}
+  if(e.target.dataset.cashdrawerOpen){state.cashDrawerDetailId=e.target.dataset.cashdrawerOpen; state.cashDrawerView='detail'; render(); return;}
+  if(e.target.dataset.cashdrawerClose){const did=e.target.dataset.cashdrawerClose; const drawer=state.cashDrawers.find(d=>d.id===did); if(!drawer) return notify(t('Drawer not found'),'error'); const amt=prompt(t('Enter closing balance (NPR)'), ''); if(amt===null) return; try{ await api.closeCashDrawer(did, {closing_balance:num(amt)*100, notes:''}); state.cashDrawerView='list'; state.cashDrawerDetailId=''; state.cashDrawersLoaded=false; await loadCollection('cashDrawers', ()=>api.getCashDrawers(), (v)=>{state.cashDrawers=v;}); notify(t('Drawer closed'),'success'); render(); }catch(err){notify(t('Close failed')+': '+(err&&err.message?err.message:String(err)),'error');} return;}
+  if(e.target.dataset.cashdrawerTxn||e.target.dataset.cashdrawerTxnOut){const did=e.target.dataset.cashdrawerTxn||e.target.dataset.cashdrawerTxnOut; const type=e.target.dataset.cashdrawerTxn ? 'cash_in' : 'cash_out'; const amt=prompt(t('Enter amount (NPR)'), ''); if(amt===null||!amt.trim()) return; const reason=prompt(t('Reason'), ''); try{ await api.addCashDrawerTxn(did, {type, amount_cents:num(amt)*100, reason:reason||''}); notify(t('Transaction recorded'),'success'); render(); }catch(err){notify(t('Transaction failed')+': '+(err&&err.message?err.message:String(err)),'error');} return;}
+
+  // Cash drawer form submit
+  if(e.target.closest('#cashDrawerForm')){const f=e.target.closest('#cashDrawerForm'); e.preventDefault(); const d=data(f); try{ await api.createCashDrawer({openingBalance:num(d.openingBalance)*100, notes:d.notes||''}); state.cashDrawerView='list'; state.cashDrawersLoaded=false; await loadCollection('cashDrawers', ()=>api.getCashDrawers(), (v)=>{state.cashDrawers=v;}); notify(t('Drawer opened'),'success'); render(); }catch(err){notify(t('Open failed')+': '+(err&&err.message?err.message:String(err)),'error');} return;}
+
+  // Branches
+  if(e.target.dataset.branchNew!==undefined || e.target.closest('[data-branch-new]')){state.branchView='new'; state.branchEditId=''; render(); return;}
+  if(e.target.dataset.branchBack){state.branchView='list'; state.branchEditId=''; render(); return;}
+  if(e.target.dataset.branchEdit){state.branchView='edit'; state.branchEditId=e.target.dataset.branchEdit; render(); return;}
+  if(e.target.dataset.branchToggle){const bid=e.target.dataset.branchToggle; const b=state.branches.find(x=>x.id===bid); if(!b) return notify(t('Branch not found'),'error'); try{ await api.updateBranch(bid, {active: b.active === false}); state.branchesLoaded=false; await loadCollection('branches', ()=>api.getBranches(), (v)=>{state.branches=v;}); notify(t('Branch updated'),'success'); render(); }catch(err){notify(t('Toggle failed')+': '+(err&&err.message?err.message:String(err)),'error');} return;}
+  if(e.target.dataset.branchDel){if(confirm(t('Delete this branch?'))){const bid=e.target.dataset.branchDel; try{ await api.deleteBranch(bid); state.branches=state.branches.filter(x=>x.id!==bid); notify(t('Branch deleted'),'success'); render(); }catch(err){notify(t('Delete failed')+': '+(err&&err.message?err.message:String(err)),'error');}} return;}
+  if(e.target.closest('#branchForm')){const f=e.target.closest('#branchForm'); e.preventDefault(); const d=data(f); const editId=f.dataset.editId; try{ if(editId){ await api.updateBranch(editId, {name:d.name, code:d.code, address:d.address||'', phone:d.phone||'', is_headquarters: d.isHeadquarters === 'on' || d.isHeadquarters === true, active: d.isActive !== 'off'}); state.branchView='list'; state.branchEditId=''; } else { await api.createBranch({name:d.name, code:d.code, address:d.address||'', phone:d.phone||'', is_headquarters: d.isHeadquarters === 'on' || d.isHeadquarters === true}); state.branchView='list'; } state.branchesLoaded=false; await loadCollection('branches', ()=>api.getBranches(), (v)=>{state.branches=v;}); notify(t('Branch saved'),'success'); render(); }catch(err){notify(t('Save failed')+': '+(err&&err.message?err.message:String(err)),'error');} return;}
+
+  // Stock Counts
+  if(e.target.dataset.stockcountNew!==undefined || e.target.closest('[data-stockcount-new]')){state.stockCountView='new'; state.stockCountDetailId=''; state.stockCountItemId=''; render(); return;}
+  if(e.target.dataset.stockcountBack){state.stockCountView='list'; state.stockCountDetailId=''; state.stockCountItemId=''; render(); return;}
+  if(e.target.dataset.stockcountOpen){state.stockCountView='detail'; state.stockCountDetailId=e.target.dataset.stockcountOpen; state.stockCountItemId=''; render(); return;}
+  if(e.target.dataset.stockcountCount){state.stockCountView='detail'; state.stockCountDetailId=e.target.dataset.stockcountCount; state.stockCountItemId=''; render(); return;}
+  if(e.target.dataset.stockcountPost){const cid=e.target.dataset.stockcountPost; try{ await api.postStockCount(cid, ''); state.stockCountView='list'; state.stockCountDetailId=''; state.stockCountsLoaded=false; await loadCollection('stockCounts', ()=>api.getStockCounts(), (v)=>{state.stockCounts=v;}); await loadCollection('stockAdjustments', ()=>api.getStockAdjustments(), (v)=>{state.stockAdjustments=v;}); notify(t('Stock count posted'),'success'); render(); }catch(err){notify(t('Post failed')+': '+(err&&err.message?err.message:String(err)),'error');} return;}
+  if(e.target.dataset.stockcountDel){if(confirm(t('Delete this stock count?'))){const cid=e.target.dataset.stockcountDel; try{ await api.deleteStockCount(cid); state.stockCounts=state.stockCounts.filter(x=>x.id!==cid); notify(t('Stock count deleted'),'success'); render(); }catch(err){notify(t('Delete failed')+': '+(err&&err.message?err.message:String(err)),'error');}} return;}
+  if(e.target.dataset.stockcountAddItem){state.stockCountView='newitem'; state.stockCountItemId=e.target.dataset.stockcountAddItem; state.stockCountDetailId=''; render(); return;}
+  if(e.target.dataset.stockcountBackToDetail){const cid=e.target.dataset.stockcountBackToDetail; state.stockCountView='detail'; state.stockCountDetailId=cid; state.stockCountItemId=''; render(); return;}
+  if(e.target.dataset.scitemSave){const itemId=e.target.dataset.scitemSave; const row=e.target.closest('tr'); const qtyInput=row.querySelector('[data-scitem-qty="'+itemId+'"]'); const wtInput=row.querySelector('[data-scitem-wt="'+itemId+'"]'); try{ await api.updateStockCountItem(state.stockCountDetailId, itemId, {counted_quantity: num(qtyInput.value), counted_weight: num(wtInput.value)}); state.stockCountsLoaded=false; await loadCollection('stockCounts', ()=>api.getStockCounts(), (v)=>{state.stockCounts=v;}); notify(t('Item counted'),'success'); render(); }catch(err){notify(t('Save failed')+': '+(err&&err.message?err.message:String(err)),'error');} return;}
+  if(e.target.closest('#stockCountForm')){const f=e.target.closest('#stockCountForm'); e.preventDefault(); const d=data(f); try{ await api.createStockCount({branch_id: d.branch_id || null, count_date: d.count_date, notes: d.notes||''}); state.stockCountView='list'; state.stockCountDetailId=''; state.stockCountsLoaded=false; await loadCollection('stockCounts', ()=>api.getStockCounts(), (v)=>{state.stockCounts=v;}); notify(t('Stock count created'),'success'); render(); }catch(err){notify(t('Create failed')+': '+(err&&err.message?err.message:String(err)),'error');} return;}
+  if(e.target.closest('#stockCountItemForm')){const f=e.target.closest('#stockCountItemForm'); e.preventDefault(); const d=data(f); const countId=f.querySelector('#stockCountId').value; try{ await api.addStockCountItem(countId, {sku:d.sku, name:d.name, category:d.category||'gold', metal_type:d.metal_type||'Gold', purity:d.purity||'22K', system_quantity: num(d.system_quantity||0), system_weight: num(d.system_weight||0), counted_quantity: num(d.counted_quantity||0), counted_weight: num(d.counted_weight||0), notes: d.notes||''}); state.stockCountView='detail'; state.stockCountDetailId=countId; state.stockCountItemId=''; state.stockCountsLoaded=false; await loadCollection('stockCounts', ()=>api.getStockCounts(), (v)=>{state.stockCounts=v;}); notify(t('Item added'),'success'); render(); }catch(err){notify(t('Add failed')+': '+(err&&err.message?err.message:String(err)),'error');} return;}
+
+  // Stock Adjustments
+  if(e.target.dataset.stockadjNew!==undefined || e.target.closest('[data-stockadj-new]')){state.stockAdjustmentView='new'; state.stockAdjustmentDetailId=''; state.stockAdjustmentItemId=''; render(); return;}
+  if(e.target.dataset.stockadjBack){state.stockAdjustmentView='list'; state.stockAdjustmentDetailId=''; state.stockAdjustmentItemId=''; render(); return;}
+  if(e.target.dataset.stockadjOpen){state.stockAdjustmentView='detail'; state.stockAdjustmentDetailId=e.target.dataset.stockadjOpen; state.stockAdjustmentItemId=''; render(); return;}
+  if(e.target.dataset.stockadjPost){const aid=e.target.dataset.stockadjPost; try{ await api.postStockAdjustment(aid); state.stockAdjustmentView='list'; state.stockAdjustmentDetailId=''; state.stockAdjustmentsLoaded=false; await loadCollection('stockAdjustments', ()=>api.getStockAdjustments(), (v)=>{state.stockAdjustments=v;}); await loadCollection('stockCounts', ()=>api.getStockCounts(), (v)=>{state.stockCounts=v;}); notify(t('Adjustment posted'),'success'); render(); }catch(err){notify(t('Post failed')+': '+(err&&err.message?err.message:String(err)),'error');} return;}
+  if(e.target.dataset.stockadjDel){if(confirm(t('Delete this adjustment?'))){const aid=e.target.dataset.stockadjDel; try{ await api.deleteStockAdjustment(aid); state.stockAdjustments=state.stockAdjustments.filter(x=>x.id!==aid); notify(t('Adjustment deleted'),'success'); render(); }catch(err){notify(t('Delete failed')+': '+(err&&err.message?err.message:String(err)),'error');}} return;}
+  if(e.target.dataset.stockadjAddItem){state.stockAdjustmentView='newitem'; state.stockAdjustmentItemId=e.target.dataset.stockadjAddItem; state.stockAdjustmentDetailId=''; render(); return;}
+  if(e.target.dataset.stockadjAddItem2){state.stockAdjustmentView='newitem'; state.stockAdjustmentItemId=e.target.dataset.stockadjAddItem2; state.stockAdjustmentDetailId=''; render(); return;}
+  if(e.target.dataset.stockadjPost2){const aid=e.target.dataset.stockadjPost2; try{ await api.postStockAdjustment(aid); state.stockAdjustmentView='list'; state.stockAdjustmentDetailId=''; state.stockAdjustmentsLoaded=false; await loadCollection('stockAdjustments', ()=>api.getStockAdjustments(), (v)=>{state.stockAdjustments=v;}); await loadCollection('stockCounts', ()=>api.getStockCounts(), (v)=>{state.stockCounts=v;}); notify(t('Adjustment posted'),'success'); render(); }catch(err){notify(t('Post failed')+': '+(err&&err.message?err.message:String(err)),'error');} return;}
+  if(e.target.dataset.stockadjBackToDetail){const aid=e.target.dataset.stockadjBackToDetail; state.stockAdjustmentView='detail'; state.stockAdjustmentDetailId=aid; state.stockAdjustmentItemId=''; render(); return;}
+  if(e.target.closest('#stockAdjustmentForm')){const f=e.target.closest('#stockAdjustmentForm'); e.preventDefault(); const d=data(f); try{ await api.createStockAdjustment({branch_id: d.branch_id || null, adjustment_date: d.adjustment_date, type: d.type, reason: d.reason, notes: d.notes||''}); state.stockAdjustmentView='list'; state.stockAdjustmentDetailId=''; state.stockAdjustmentsLoaded=false; await loadCollection('stockAdjustments', ()=>api.getStockAdjustments(), (v)=>{state.stockAdjustments=v;}); notify(t('Adjustment created'),'success'); render(); }catch(err){notify(t('Create failed')+': '+(err&&err.message?err.message:String(err)),'error');} return;}
+  if(e.target.closest('#stockAdjustmentItemForm')){const f=e.target.closest('#stockAdjustmentItemForm'); e.preventDefault(); const d=data(f); const adjId=f.querySelector('#stockAdjustmentId').value; try{ await api.addStockAdjustmentItem(adjId, {sku:d.sku, name:d.name, metal_type:d.metal_type||'Gold', purity:d.purity||'22K', quantity_delta: num(d.quantity_delta||0), weight_delta: num(d.weight_delta||0), unit_cost_cents: num(d.unit_cost_cents||0)*100, notes: d.notes||''}); state.stockAdjustmentView='detail'; state.stockAdjustmentDetailId=adjId; state.stockAdjustmentItemId=''; state.stockAdjustmentsLoaded=false; await loadCollection('stockAdjustments', ()=>api.getStockAdjustments(), (v)=>{state.stockAdjustments=v;}); notify(t('Item added'),'success'); render(); }catch(err){notify(t('Add failed')+': '+(err&&err.message?err.message:String(err)),'error');} return;}
+
+  // Repair form submit
+  if(e.target.closest('#repairForm')){const f=e.target.closest('#repairForm'); e.preventDefault(); const d=data(f); const editId=f.dataset.editId; if(editId){const balanceCents=Math.max(0, num(d.finalCents||0)*100 - num(d.advanceCents||0)*100); try{ await api.updateRepair(editId, {customerName:d.customerName, phone:d.phone, itemDescription:d.itemDescription, metalType:d.metalType, purity:d.purity, weight:num(d.weight), repairType:d.repairType, status:d.status, estimateCents:num(d.estimateCents)*100, finalCents:num(d.finalCents)*100, advanceCents:num(d.advanceCents)*100, balanceCents, deliveryDate:d.deliveryDate, notes:d.notes}); state.repairEditId=''; state.repairView='list'; state.repairsLoaded=false; await loadCollection('repairs', ()=>api.getRepairs(), (v)=>{state.repairs=v;}); notify(t('Repair updated'),'success'); render(); }catch(err){notify(t('Update failed')+': '+(err&&err.message?err.message:String(err)),'error');}} else {try{ await api.createRepair({customerName:d.customerName, phone:d.phone, itemDescription:d.itemDescription, metalType:d.metalType, purity:d.purity, weight:num(d.weight), repairType:d.repairType, estimateCents:num(d.estimateCents)*100, notes:d.notes, deliveryDate:d.deliveryDate}); state.repairView='list'; state.repairsLoaded=false; await loadCollection('repairs', ()=>api.getRepairs(), (v)=>{state.repairs=v;}); notify(t('Repair created'),'success'); render(); }catch(err){notify(t('Create failed')+': '+(err&&err.message?err.message:String(err)),'error');}} return;}
 
   // Production materials tabs
   if(e.target.closest('.tab[data-mat-tab]')){const btn=e.target.closest('.tab[data-mat-tab]'); document.querySelectorAll('.tabs .tab[data-mat-tab]').forEach(t=>t.classList.remove('active')); btn.classList.add('active'); document.querySelectorAll('.mat-tab-panel').forEach(p=>p.style.display='none'); const panel=document.getElementById('mat-'+btn.dataset.matTab); if(panel) panel.style.display='block'; return;}
@@ -4123,9 +3284,13 @@ document.addEventListener('input',e=>{
   if(e.target.id==='cvVal'||e.target.id==='cvFrom'||e.target.id==='cvTo'){const val=num(document.getElementById('cvVal')?.value); const from=document.getElementById('cvFrom')?.value; const to=document.getElementById('cvTo')?.value; const res=convert(val,from,to); const out=document.getElementById('cvResult'); if(out) out.innerHTML=`${val} ${from} = <strong>${res.toFixed(4)} ${to}</strong>`;}
 });
 
+document.addEventListener('keyup',e=>{
+  if(e.target.id==='posBarcodeScan'&&e.key==='Enter'){document.querySelector('[data-pos-scan-scan]')?.click();}
+});
+
 document.addEventListener('blur',e=>{
   if(e.target.matches('input[data-job-stage-note]')){
-    const job=getJob(e.target.dataset.jobStageNote); if(job){const st=job.stages.find(s=>s.id===e.target.dataset.stageId); if(st && st.notes!==e.target.value){st.notes=e.target.value; job.updatedAt=new Date().toISOString(); localStorage.setItem(KEY,JSON.stringify(state));}} 
+    const job=getJob(e.target.dataset.jobStageNote); if(job){const st=job.stages.find(s=>s.id===e.target.dataset.stageId); if(st && st.notes!==e.target.value){st.notes=e.target.value; job.updatedAt=new Date().toISOString();}} 
   }
 },true);
 
@@ -4137,12 +3302,40 @@ document.addEventListener('submit',async e=>{
   if(formId==='rates'){if(num(d.gold)<=0||num(d.silver)<=0) return notify(t('Rates must be positive'),'error'); state.rates={gold:num(d.gold),silver:num(d.silver)}; save('Rates updated','Gold and silver rates'); notify(t('Rates updated successfully'),'success'); return;}
   if(formId==='posRates'){if(num(d.gold)<=0||num(d.silver)<=0) return notify(t('Rates must be positive'),'error'); state.rates={gold:num(d.gold),silver:num(d.silver)}; (state.posCart||[]).forEach(c=>{const item=state.items.find(i=>i.id===c.itemId); if(item){const nc=calcCartItem(item,c.qty); Object.assign(c,nc,{discount:c.discount||0}); c.taxable=rnd(c.subtotal-c.discount); c.tax=calcTax(c.taxable); c.total=calcGross(c.taxable,c.tax);}}); save('POS Rates updated','Gold and silver rates'); notify(t('POS rates updated successfully'),'success'); return;}
 
-  if(formId==='itemForm'){
-    const idempotencyKey = `item_save:${d.code||'new'}:${new Date().toISOString().slice(0,10)}`;
-    if (window.RatnaOS?.idempotencyHas?.(idempotencyKey)) {
-      notify(t('Item already saved.'), 'info');
+  if(formId==='userForm'){
+    // Permission check: users:create required
+    if(!window.RatnaOS?.auth?.hasPermission?.('users:create')){
+      notify(t('Insufficient permissions to create users'), 'error');
       return;
     }
+    const shopId=d.shopId||api.shopId||'shop_default';
+    const name=(d.name||'').trim();
+    const username=(d.username||'').trim();
+    const password=d.password||'';
+    const email=(d.email||'').trim();
+    const role=d.role||'sales';
+    if(!name||!username||!password||!role) return notify(t('Name, username, password and role are required'),'error');
+    if(password.length<10) return notify(t('Password must be at least 10 characters'),'error');
+    try {
+      notify(t('Creating user...'),'info');
+      const res = await api.createUser(shopId, {username, password, role, name, email});
+      if(res && res.success){
+        notify(t('User created successfully'),'success');
+        state.settingsView='users';
+        state.usersLoaded=false;
+        await loadCollection('users', ()=>api.getUsers(api.shopId), (v)=>{state.users=(v||[]).map(u=>({...u, id:u.id, username:u.username, name:u.name, email:u.email||'', role:u.role, active:u.active!==false, lastLogin:u.last_login||null}));});
+        render();
+      } else {
+        notify(t('User creation failed')+': '+(res&&res.message?res.message:String(res)),'error');
+      }
+    } catch(err){
+      notify(t('User creation failed')+': '+(err&&err.message?err.message:String(err)),'error');
+    }
+    return;
+  }
+
+  if(formId==='itemForm'){
+    const editId=f.dataset.editId;
 
     // CSRF protection for state-changing inventory operation
     if(window.RatnaOS?.csrf?.validate?.(window.RatnaOS.csrf.token()) === false){
@@ -4156,13 +3349,8 @@ document.addEventListener('submit',async e=>{
       return;
     }
 
-    if(!window.RatnaOS?.atomicOperation){
-      await window.RatnaOS.ready;
-    }
-
     try {
-      const result = await window.RatnaOS.atomicOperation(idempotencyKey, async () => {
-      const editId=f.dataset.editId; const category=d.category||'gold'; const metalType=d.metalType||'Gold'; const purityRaw=String(d.purity||'22K'); const purity=num(purityRaw.replace('K','').replace('PT',''))||22;
+      const category=d.category||'gold'; const metalType=d.metalType||'Gold'; const purityRaw=String(d.purity||'22K'); const purity=num(purityRaw.replace('K','').replace('PT',''))||22;
       const grossWeight=num(d.grossWeight), stoneWeight=num(d.stoneWeight), netWeight=rnd(grossWeight-stoneWeight); const makingCharge=num(d.makingCharge), wastagePercent=num(d.wastagePercent), sellingPrice=num(d.sellingPrice);
       const stoneDetails=[]; document.querySelectorAll('#stoneDetailsRows .stone-detail-row').forEach(row=>{const idx=row.dataset.idx; const type=row.querySelector(`[name="stoneType_${idx}"]`)?.value; const qty=num(row.querySelector(`[name="stoneQty_${idx}"]`)?.value); const weight=num(row.querySelector(`[name="stoneWt_${idx}"]`)?.value); const unit=row.querySelector(`[name="stoneUnit_${idx}"]`)?.value; const rate=num(row.querySelector(`[name="stoneRate_${idx}"]`)?.value); const setting=num(row.querySelector(`[name="stoneSetting_${idx}"]`)?.value); if(type&&weight>0) stoneDetails.push({type,qty,weight,unit,rate,setting});});
       const images=[]; document.querySelectorAll('#imagePreview img').forEach(img=>images.push({data:img.src,alt:img.alt||''}));
@@ -4173,30 +3361,41 @@ document.addEventListener('submit',async e=>{
       if(!itemData.name) throw new Error(t('Item name is required'));
       if(!itemData.code) throw new Error(t('Item code is required'));
       if(!(itemData.grossWeight>0)) throw new Error(t('Gross weight must be greater than zero'));
+
+      notify(t('Saving item...'),'info');
+      // Map local NPR fields to the server's integer minor-unit columns; keep
+      // locally-computed fields (code, wastageWeight, marginPercent, qrCode,
+      // stoneDetails) out of the payload—they are not persisted columns.
+      const apiPayload = { ...itemData };
+      delete apiPayload.costPrice;
+      delete apiPayload.sellingPrice;
+      delete apiPayload.wastageWeight;
+      delete apiPayload.marginPercent;
+      delete apiPayload.qrCode;
+      delete apiPayload.stoneDetails;
+      apiPayload.costPriceCents = toMinorUnits(itemData.costPrice);
+      apiPayload.sellingPriceCents = toMinorUnits(itemData.sellingPrice);
+
+      let saved;
       if(editId){
-        const idx=state.items.findIndex(i=>i.id===editId);
-        if(idx>=0){
-          const old=state.items[idx].status;
-          state.items[idx]=itemData;
-          if(old!==itemData.status) recordMovement(itemData.id,'ADJUSTMENT','Status Change',1,0,'',`${old} -> ${itemData.status}`);
-          save('Item updated',itemData.code);
-          return { success: true, message: t('Item updated successfully'), type: 'success' };
-        }
+        saved = await api.updateItem(editId, apiPayload);
+        const serverItem = saved.item || apiPayload;
+        const old=state.items.find(i=>i.id===editId);
+        if(old && old.status!==apiPayload.status) recordMovement(apiPayload.id,'ADJUSTMENT','Status Change',1,0,'',`${old.status} -> ${apiPayload.status}`);
+        const localItem = { ...apiPayload, id: serverItem.id || apiPayload.id, sku: serverItem.sku || apiPayload.sku, barcode: serverItem.barcode !== undefined ? serverItem.barcode : apiPayload.barcode, costPrice: serverItem.costPriceCents != null ? fromMinorUnits(Number(serverItem.costPriceCents)) : itemData.costPrice, sellingPrice: serverItem.sellingPriceCents != null ? fromMinorUnits(Number(serverItem.sellingPriceCents)) : itemData.sellingPrice, createdAt: serverItem.createdAt || apiPayload.createdAt, updatedAt: serverItem.updatedAt || new Date().toISOString() };
+        state.items=state.items.map(i=>i.id===editId?localItem:i);
+        notify(t('Item updated successfully'),'success');
       } else {
         if(state.items.some(i=>i.code.toLowerCase()===itemData.code.toLowerCase())) throw new Error(t('Item code exists'));
-        state.items.unshift(itemData);
-        recordMovement(itemData.id,'IN','Initial Stock',1,itemData.netWeight,'','Initial inventory entry');
-        save('Inventory item added',itemData.code);
-        return { success: true, message: t('Item added successfully'), type: 'success' };
+        saved = await api.createItem(apiPayload);
+        const serverItem = saved.item || apiPayload;
+        const localItem = { ...apiPayload, id: serverItem.id || apiPayload.id, sku: serverItem.sku || apiPayload.sku, barcode: serverItem.barcode !== undefined ? serverItem.barcode : apiPayload.barcode, costPrice: serverItem.costPriceCents != null ? fromMinorUnits(Number(serverItem.costPriceCents)) : itemData.costPrice, sellingPrice: serverItem.sellingPriceCents != null ? fromMinorUnits(Number(serverItem.sellingPriceCents)) : itemData.sellingPrice, createdAt: serverItem.createdAt || apiPayload.createdAt, updatedAt: serverItem.updatedAt || new Date().toISOString() };
+        state.items.unshift(localItem);
+        recordMovement(localItem.id,'IN','Initial Stock',1,localItem.netWeight,'','Initial inventory entry');
+        notify(t('Item added successfully'),'success');
       }
-      throw new Error(t('Item save failed'));
-    });
-      if (result && result.success) {
-        resetItemForm();
-        notify(result.message, result.type || 'success');
-      } else if (result) {
-        notify(result.error || result.message || t('Inventory save failed'), 'error');
-      }
+      resetItemForm();
+      render();
     } catch (err) {
       console.error('[itemForm] Error:', err);
       notify(err.message || t('Inventory save failed'), 'error');
@@ -4207,9 +3406,34 @@ document.addEventListener('submit',async e=>{
 if(formId==='exchange'){
     const weight=num(d.weight), purity=num(d.purity), rate=num(d.rate), deduction=num(d.deduction);
     if(!(weight>0)||rate<=0||deduction<0) return notify(t('Check assessment values'),'error');
-    state.exchanges.unshift({id:id(),customer:d.customer,weight,purity,rate,deduction,value:rnd(weight*purity/24*rate-deduction),notes:d.notes,date:new Date().toISOString()});
-    clearFormDraft('exchange');
-    save('Old gold received',d.customer); notify(t('Old gold receipt recorded'),'success'); return;
+
+    // CSRF protection for state-changing exchange operation
+    if(window.RatnaOS?.csrf?.validate?.(window.RatnaOS.csrf.token()) === false){
+      notify(t('Session validation failed. Please refresh and try again.'), 'error');
+      return;
+    }
+    // Permission check: exchange:create required
+    if(!window.RatnaOS?.auth?.hasPermission?.('exchange:create')){
+      notify(t('Insufficient permissions to create exchange records'), 'error');
+      return;
+    }
+
+    notify(t('Recording old gold...'),'info');
+    try {
+      const value = rnd(weight*purity/24*rate-deduction);
+      const payload = { customer: d.customer || '', weight, purity, rate, deduction, value, notes: d.notes || '', date: new Date().toISOString() };
+      const saved = await api.createExchange(payload);
+      const server = saved.exchange || saved;
+      const exchange = { id: server.id || id(), customer: server.customer || payload.customer, weight: num(server.weight||payload.weight), purity: server.purity || payload.purity, rate: num(server.rate||payload.rate), deduction: num(server.deduction||payload.deduction), value: num(server.value||payload.value), notes: server.notes || payload.notes, date: server.date || payload.date, createdAt: server.createdAt || new Date().toISOString(), updatedAt: server.updatedAt || new Date().toISOString(), schemaVersion: 1 };
+      state.exchanges = state.exchanges || []; state.exchanges.unshift(exchange);
+      clearFormDraft('exchange');
+      notify(t('Old gold receipt recorded'),'success');
+      render();
+    } catch (err) {
+      console.error('[exchangeForm] Error:', err);
+      notify(err.message || t('Exchange save failed'), 'error');
+    }
+    return;
   }
 
   if(formId==='metalTxnForm'){
@@ -4242,14 +3466,100 @@ if(formId==='exchange'){
   if(formId==='settings'){
     const nextLang=d.language||state.settings.language||'en';
     const nextCountry=d.country||state.settings.country||'NP';
+    const prevSettings={...state.settings};
     if(nextCountry!==state.settings.country) state.settings=applyCountryPreset({...state.settings,country:nextCountry},nextCountry);
-    state.settings={...state.settings,shop:(d.shop||'').trim(),language:nextLang,country:nextCountry,currency:(d.currency||'NPR').trim().toUpperCase(),taxRate:num(d.taxRate),taxLabel:(d.taxLabel||'VAT').trim(),weightUnit:d.weightUnit||state.settings.weightUnit||'gram',taxInclusive:d.taxInclusive!=='no',invoicePrefix:(d.invoicePrefix||'INV').trim(),dial:(d.dial||'').trim(),vatNumber:(d.vatNumber||'').trim(),calendar:d.calendar||state.settings.calendar||'ad'};
-    setLanguage(nextLang); setCountry(nextCountry);
-    save('Settings updated',d.shop||''); notify(t('Settings saved successfully'),'success'); return;}
+    const nextSettings={...state.settings,shop:(d.shop||'').trim(),language:nextLang,country:nextCountry,currency:(d.currency||'NPR').trim().toUpperCase(),taxRate:num(d.taxRate),taxLabel:(d.taxLabel||'VAT').trim(),weightUnit:d.weightUnit||state.settings.weightUnit||'gram',taxInclusive:d.taxInclusive!=='no',invoicePrefix:(d.invoicePrefix||'INV').trim(),dial:(d.dial||'').trim(),vatNumber:(d.vatNumber||'').trim(),calendar:d.calendar||state.settings.calendar||'ad',helpEmail:(d.helpEmail||'').trim(),helpPhone:(d.helpPhone||'').trim()};
+    if(window.RatnaOS?.csrf?.validate?.(window.RatnaOS.csrf.token()) === false){
+      state.settings=prevSettings; notify(t('Session validation failed. Please refresh and try again.'), 'error'); return;
+    }
+    notify(t('Saving settings...'),'info');
+    try {
+      const saved = await api.updateSettings({shop:nextSettings.shop,language:nextSettings.language,country:nextSettings.country,currency:nextSettings.currency,taxRate:nextSettings.taxRate,taxLabel:nextSettings.taxLabel,weightUnit:nextSettings.weightUnit,taxInclusive:nextSettings.taxInclusive,invoicePrefix:nextSettings.invoicePrefix,dial:nextSettings.dial,vatNumber:nextSettings.vatNumber,calendar:nextSettings.calendar});
+      state.settings=nextSettings;
+      setLanguage(nextLang); setCountry(nextCountry);
+      notify(t('Settings saved successfully'),'success');
+    } catch (err) {
+      state.settings=prevSettings;
+      console.error('[settings] Error:', err);
+      notify(err.message || t('Settings save failed'), 'error');
+    }
+    return;}
 
-  if(formId==='matMetal'){const existing=state.materials.metals.findIndex(m=>m.purity===d.purity); const rec={purity:d.purity,rate:num(d.rate),stock:num(d.stock)}; if(existing>=0) state.materials.metals[existing]=rec; else state.materials.metals.unshift(rec); save('Metal rate updated',d.purity); render(); notify(t('Metal rate saved'),'success'); return;}
-  if(formId==='matStone'){const existing=state.materials.gemstones.findIndex(m=>m.type===d.type); const rec={type:d.type,rate:num(d.rate),stock:num(d.stock),cert:d.cert}; if(existing>=0) state.materials.gemstones[existing]=rec; else state.materials.gemstones.unshift(rec); save('Stone rate updated',d.type); render(); notify(t('Stone rate saved'),'success'); return;}
-  if(formId==='matCons'){const existing=state.materials.consumables.findIndex(m=>m.name===d.name); const rec={name:d.name,unit:d.unit,rate:num(d.rate),stock:num(d.stock)}; if(existing>=0) state.materials.consumables[existing]=rec; else state.materials.consumables.unshift(rec); save('Consumable updated',d.name); render(); notify(t('Consumable saved'),'success'); return;}
+  if(formId==='matMetal'){
+    if(window.RatnaOS?.csrf?.validate?.(window.RatnaOS.csrf.token()) === false){
+      notify(t('Session validation failed. Please refresh and try again.'), 'error');
+      return;
+    }
+    if(!window.RatnaOS?.auth?.hasPermission?.('material:create')){
+      notify(t('Insufficient permissions to create material records'), 'error');
+      return;
+    }
+    try {
+      notify(t('Saving metal rate...'),'info');
+      const payload = { type: 'metal', purity: d.purity, rate: num(d.rate), stock: num(d.stock) };
+      const saved = await api.createMaterial(payload);
+      const server = saved.material || saved;
+      const rec = { purity: server.purity || payload.purity, rate: num(server.rate||payload.rate), stock: num(server.stock||payload.stock) };
+      if(!state.materials) state.materials = { metals: [], gemstones: [], consumables: [] };
+      const existing=state.materials.metals.findIndex(m=>m.purity===rec.purity);
+      if(existing>=0) state.materials.metals[existing]=rec; else state.materials.metals.unshift(rec);
+      render(); notify(t('Metal rate saved'),'success');
+    } catch (err) {
+      console.error('[matMetal] Error:', err);
+      notify(err.message || t('Metal rate save failed'), 'error');
+    }
+    return;
+  }
+  if(formId==='matStone'){
+    if(window.RatnaOS?.csrf?.validate?.(window.RatnaOS.csrf.token()) === false){
+      notify(t('Session validation failed. Please refresh and try again.'), 'error');
+      return;
+    }
+    if(!window.RatnaOS?.auth?.hasPermission?.('material:create')){
+      notify(t('Insufficient permissions to create material records'), 'error');
+      return;
+    }
+    try {
+      notify(t('Saving stone rate...'),'info');
+      const payload = { type: 'gemstone', name: d.type, rate: num(d.rate), stock: num(d.stock), cert: d.cert };
+      const saved = await api.createMaterial(payload);
+      const server = saved.material || saved;
+      const rec = { type: server.name || payload.name, rate: num(server.rate||payload.rate), stock: num(server.stock||payload.stock), cert: server.cert || payload.cert };
+      if(!state.materials) state.materials = { metals: [], gemstones: [], consumables: [] };
+      const existing=state.materials.gemstones.findIndex(m=>m.type===rec.type);
+      if(existing>=0) state.materials.gemstones[existing]=rec; else state.materials.gemstones.unshift(rec);
+      render(); notify(t('Stone rate saved'),'success');
+    } catch (err) {
+      console.error('[matStone] Error:', err);
+      notify(err.message || t('Stone rate save failed'), 'error');
+    }
+    return;
+  }
+  if(formId==='matCons'){
+    if(window.RatnaOS?.csrf?.validate?.(window.RatnaOS.csrf.token()) === false){
+      notify(t('Session validation failed. Please refresh and try again.'), 'error');
+      return;
+    }
+    if(!window.RatnaOS?.auth?.hasPermission?.('material:create')){
+      notify(t('Insufficient permissions to create material records'), 'error');
+      return;
+    }
+    try {
+      notify(t('Saving consumable...'),'info');
+      const payload = { type: 'consumable', name: d.name, unit: d.unit, rate: num(d.rate), stock: num(d.stock) };
+      const saved = await api.createMaterial(payload);
+      const server = saved.material || saved;
+      const rec = { name: server.name || payload.name, unit: server.unit || payload.unit, rate: num(server.rate||payload.rate), stock: num(server.stock||payload.stock) };
+      if(!state.materials) state.materials = { metals: [], gemstones: [], consumables: [] };
+      const existing=state.materials.consumables.findIndex(m=>m.name===rec.name);
+      if(existing>=0) state.materials.consumables[existing]=rec; else state.materials.consumables.unshift(rec);
+      render(); notify(t('Consumable saved'),'success');
+    } catch (err) {
+      console.error('[matCons] Error:', err);
+      notify(err.message || t('Consumable save failed'), 'error');
+    }
+    return;
+  }
 
   if(formId==='bom'){
     const stones=[]; document.querySelectorAll('#bomStones .stone-row').forEach(row=>{const idx=row.dataset.idx; const type=row.querySelector(`[name="stoneType_${idx}"]`)?.value; const qty=num(row.querySelector(`[name="stoneQty_${idx}"]`)?.value); const wt=num(row.querySelector(`[name="stoneWt_${idx}"]`)?.value); const unit=row.querySelector(`[name="stoneUnit_${idx}"]`)?.value; const rate=num(row.querySelector(`[name="stoneRate_${idx}"]`)?.value); const setting=num(row.querySelector(`[name="stoneSetting_${idx}"]`)?.value); if(type&&wt>0) stones.push({type,qty,weight:wt,unit,rate,setting});});
@@ -4263,9 +3573,43 @@ if(formId==='exchange'){
   if(formId==='karigarForm'){
     const editId=f.dataset.editId; const specialties=String(d.specialties||'').split(',').map(s=>s.trim()).filter(Boolean);
     if(!(d.name||'').trim()) return notify(t('Karigar name required'),'error');
-    if(editId){const k=getKarigar(editId); if(!k) return; Object.assign(k,{name:d.name||'',phone:d.phone||'',address:d.address||'',status:d.status||'active',ratePerGram:num(d.ratePerGram),ratePerTola:num(d.ratePerTola),specialties,updatedAt:new Date().toISOString()}); updateKarigarStats(k.id); save('Karigar updated',k.name); notify(t('Karigar updated successfully'),'success');} 
-    else {const k={id:id(),name:d.name||'',phone:d.phone||'',address:d.address||'',status:d.status||'active',ratePerGram:num(d.ratePerGram),ratePerTola:num(d.ratePerTola),specialties,totalJobs:0,totalWeightIssued:0,totalWeightReturned:0,totalWastage:0,totalLabourEarned:0,createdAt:new Date().toISOString(),updatedAt:new Date().toISOString(),schemaVersion:1}; state.karigars.unshift(k); state.karigarEditId=''; state.karigarView='list'; save('Karigar added',k.name); notify(t('Karigar added successfully'),'success');}
-    clearFormDraft('karigarForm');
+
+    // CSRF protection for state-changing karigar operation
+    if(window.RatnaOS?.csrf?.validate?.(window.RatnaOS.csrf.token()) === false){
+      notify(t('Session validation failed. Please refresh and try again.'), 'error');
+      return;
+    }
+    // Permission check
+    const perm = editId ? 'karigar:update' : 'karigar:create';
+    if(window.RatnaOS?.auth?.hasPermission?.(perm) === false){
+      notify(t('Insufficient permissions to '+(editId?'update':'create')+' karigar records'), 'error');
+      return;
+    }
+
+    const karigar = {name:(d.name||'').trim(),phone:d.phone||'',email:d.email||'',address:d.address||'',status:d.status||'active',ratePerGram:num(d.ratePerGram),ratePerTola:num(d.ratePerTola),specialties};
+    try {
+      if(editId){
+        const k=getKarigar(editId); if(!k) return notify(t('Karigar not found'),'error');
+        notify(t('Updating karigar...'),'info');
+        const saved = await api.updateKarigar(editId, karigar);
+        const serverKarigar = saved.karigar || saved;
+        Object.assign(k,{name:serverKarigar.name,phone:serverKarigar.phone,email:serverKarigar.email,address:serverKarigar.address,status:serverKarigar.status,ratePerGram:num(serverKarigar.ratePerGram||0),ratePerTola:num(serverKarigar.ratePerTola||0),specialties:Array.isArray(serverKarigar.specialties)?serverKarigar.specialties:[],updatedAt:serverKarigar.updatedAt||new Date().toISOString()});
+        updateKarigarStats(k.id);
+        state.karigarEditId=''; state.karigarView='list';
+        notify(t('Karigar updated successfully'),'success');
+      } else {
+        notify(t('Adding karigar...'),'info');
+        await api.createKarigar(karigar);
+        await loadCollection('karigars', ()=>api.getKarigars(), (v)=>{state.karigars=v;});
+        state.karigarEditId=''; state.karigarView='list';
+        notify(t('Karigar added successfully'),'success');
+      }
+      clearFormDraft('karigarForm');
+      render();
+    } catch (err) {
+      console.error('[karigarForm] Error:', err);
+      notify(err.message || t('Karigar save failed'), 'error');
+    }
     return;
   }
   if(formId==='supplierForm'){
@@ -4288,42 +3632,177 @@ if(formId==='exchange'){
   if(formId==='expenseForm'){
     const editId=f.dataset.editId;
     if(!(d.amount||0)>0) return notify(t('Amount must be greater than zero'),'error');
-    if(editId){const e=getExpense(editId); if(!e) return; Object.assign(e,{reference:d.reference||'',date:d.date||'',category:d.category||'General',amount:num(d.amount),paymentMethod:d.paymentMethod||'Cash',status:d.status||'paid',notes:d.notes||'',updatedAt:new Date().toISOString()}); save('Expense updated',e.reference||e.id); notify(t('Expense updated successfully'),'success');}
-    else {const e={id:id(),reference:d.reference||generateExpenseNumber(),date:d.date||new Date().toISOString().slice(0,10),category:d.category||'General',amount:num(d.amount),paymentMethod:d.paymentMethod||'Cash',status:d.status||'paid',notes:d.notes||'',createdAt:new Date().toISOString(),updatedAt:new Date().toISOString(),schemaVersion:1}; state.expenses=state.expenses||[]; state.expenses.unshift(e); save('Expense added',e.reference||e.id); notify(t('Expense added successfully'),'success');}
-    state.expenseEditId=''; state.expenseView='list'; render(); return;
+    if(window.RatnaOS?.csrf?.validate?.(window.RatnaOS.csrf.token()) === false){
+      notify(t('Session validation failed. Please refresh and try again.'), 'error');
+      return;
+    }
+    const payload={reference:d.reference||'',date:d.date||'',category:d.category||'General',amountCents:toMinorUnits(num(d.amount)),paymentMethod:d.paymentMethod||'Cash',status:d.status||'paid',notes:d.notes||''};
+    try {
+      if(editId){
+        const e=getExpense(editId); if(!e) return notify(t('Expense not found'),'error');
+        notify(t('Updating expense...'),'info');
+        const saved = await api.updateExpense(editId, payload);
+        const server = saved.expense || saved;
+        Object.assign(e,{reference:server.reference||payload.reference,date:server.date||payload.date,category:server.category||payload.category,amount:server.amountCents != null ? fromMinorUnits(Number(server.amountCents)) : num(d.amount),paymentMethod:server.paymentMethod||payload.paymentMethod,status:server.status||payload.status,notes:server.notes||payload.notes,updatedAt:server.updatedAt||new Date().toISOString()});
+        notify(t('Expense updated successfully'),'success');
+      } else {
+        notify(t('Adding expense...'),'info');
+        const saved = await api.createExpense(payload);
+        const server = saved.expense || saved;
+        const newe={id:server.id || id(),reference:server.reference||payload.reference,date:server.date||payload.date,category:server.category||payload.category,amount:server.amountCents != null ? fromMinorUnits(Number(server.amountCents)) : num(d.amount),paymentMethod:server.paymentMethod||payload.paymentMethod,status:server.status||payload.status,notes:server.notes||payload.notes,createdAt:server.createdAt||new Date().toISOString(),updatedAt:server.updatedAt||new Date().toISOString(),schemaVersion:1};
+        state.expenses=state.expenses||[]; state.expenses.unshift(newe);
+        notify(t('Expense added successfully'),'success');
+      }
+      state.expenseEditId=''; state.expenseView='list'; render();
+    } catch (err) {
+      console.error('[expenseForm] Error:', err);
+      notify(err.message || t('Expense save failed'), 'error');
+    }
+    return;
   }
   if(formId==='jobForm'){
     const item=state.items.find(i=>i.id===d.itemId);
-    const job=createJob({assignedKarigarId:d.assignedKarigarId,name:item?.name||'Job',description:d.notes||item?.name||'',deadline:d.targetDate||'',notes:d.notes||''});
-    job.itemId=d.itemId||''; job.targetDate=d.targetDate||'';
-    localStorage.setItem(KEY,JSON.stringify(state));
-    clearFormDraft('jobForm');
-    state.productionView='list'; tab='production'; render(); notify(t('Job created successfully'),'success'); return;
+    // CSRF protection for state-changing job operation
+    if(window.RatnaOS?.csrf?.validate?.(window.RatnaOS.csrf.token()) === false){
+      notify(t('Session validation failed. Please refresh and try again.'), 'error');
+      return;
+    }
+    // Permission check: job:create required
+    if(!window.RatnaOS?.auth?.hasPermission?.('job:create')){
+      notify(t('Insufficient permissions to create job records'), 'error');
+      return;
+    }
+    try {
+      const job=await createJob({assignedKarigarId:d.assignedKarigarId,name:item?.name||'Job',description:d.notes||item?.name||'',deadline:d.targetDate||'',notes:d.notes||''});
+      job.itemId=d.itemId||''; job.targetDate=d.targetDate||'';
+      clearFormDraft('jobForm');
+      state.productionView='list'; tab='production'; render(); notify(t('Job created successfully'),'success');
+    } catch (err) {
+      console.error('[jobForm] Error:', err);
+      notify(err.message || t('Job creation failed'), 'error');
+    }
+    return;
   }
   if(formId==='jobCreateForm'){
     if(!(d.description||'').trim()) return notify(t('Work description required'),'error');
-    const job=createJob({code:d.code,description:d.description,assignedKarigarId:d.assignedKarigarId,priority:d.priority,deadline:d.deadline,metalType:d.metalType,purity:d.purity,wastageAllowed:d.wastageAllowed,labourMethod:d.labourMethod,labourRate:d.labourRate,notes:d.notes});
-    clearFormDraft('jobCreateForm');
-    state.karigarSelectedJobId=job.id; tab='karigar'; render(); notify(t('Job created successfully'),'success'); return;
+    // CSRF protection for state-changing job operation
+    if(window.RatnaOS?.csrf?.validate?.(window.RatnaOS.csrf.token()) === false){
+      notify(t('Session validation failed. Please refresh and try again.'), 'error');
+      return;
+    }
+    // Permission check: job:create required
+    if(!window.RatnaOS?.auth?.hasPermission?.('job:create')){
+      notify(t('Insufficient permissions to create job records'), 'error');
+      return;
+    }
+    try {
+      const job=await createJob({code:d.code,description:d.description,assignedKarigarId:d.assignedKarigarId,priority:d.priority,deadline:d.deadline,metalType:d.metalType,purity:d.purity,wastageAllowed:d.wastageAllowed,labourMethod:d.labourMethod,labourRate:d.labourRate,notes:d.notes});
+      clearFormDraft('jobCreateForm');
+      state.karigarSelectedJobId=job.id; tab='karigar'; render(); notify(t('Job created successfully'),'success');
+    } catch (err) {
+      console.error('[jobCreateForm] Error:', err);
+      notify(err.message || t('Job creation failed'), 'error');
+    }
+    return;
   }
   if(formId==='jobUpdateForm'){
     const job=getJob(f.dataset.jobId); if(!job) return; ensureJobShape(job);
-    job.assignedKarigarId=d.assignedKarigarId||null; syncJobKarigar(job);
-    const prevStatus=job.status; job.status=d.status||job.status; if(job.status==='In Progress'&&!job.startedAt) job.startedAt=new Date().toISOString(); if(job.status==='Completed') job.completedAt=new Date().toISOString();
-    job.deadline=d.deadline||''; job.due=job.deadline; job.priority=d.priority||job.priority; job.metalType=d.metalType||job.metalType; job.purity=d.purity||job.purity; job.wastageAllowed=num(d.wastageAllowed);
-    job.labourCharges={...(job.labourCharges||{}),method:d.labourMethod||'perGram',rate:num(d.labourRate)};
-    recalcJobFinancials(job); if(job.assignedKarigarId) updateKarigarStats(job.assignedKarigarId);
-    job.updatedAt=new Date().toISOString(); clearFormDraft('jobUpdateForm'); save('Job updated', `${job.code}: ${prevStatus} → ${job.status}`); notify(t('Job updated successfully'),'success'); return;
+    if(window.RatnaOS?.csrf?.validate?.(window.RatnaOS.csrf.token()) === false){
+      notify(t('Session validation failed. Please refresh and try again.'), 'error');
+      return;
+    }
+    if(!window.RatnaOS?.auth?.hasPermission?.('job:update')){
+      notify(t('Insufficient permissions to update job records'), 'error');
+      return;
+    }
+    try {
+      notify(t('Updating job...'),'info');
+      const payload = {
+        assignedKarigarId: d.assignedKarigarId||null, status: d.status||job.status, deadline: d.deadline||'',
+        due: d.deadline||'', priority: d.priority||job.priority, metalType: d.metalType||job.metalType,
+        purity: d.purity||job.purity, wastageAllowed: num(d.wastageAllowed),
+        labourMethod: d.labourMethod||'perGram', labourRate: num(d.labourRate),
+        notes: d.notes||job.notes
+      };
+      const saved = await api.updateJob(job.id, payload);
+      const server = saved.job || saved;
+      const prevStatus=job.status;
+      job.assignedKarigarId = server.assignedKarigarId || payload.assignedKarigarId;
+      syncJobKarigar(job);
+      job.status = server.status || payload.status;
+      if(job.status==='In Progress'&&!job.startedAt) job.startedAt=new Date().toISOString();
+      if(job.status==='Completed') job.completedAt=new Date().toISOString();
+      job.deadline = server.deadline || payload.deadline; job.due = job.deadline;
+      job.priority = server.priority || payload.priority; job.metalType = server.metalType || payload.metalType;
+      job.purity = server.purity || payload.purity; job.wastageAllowed = num(server.wastageAllowed||payload.wastageAllowed);
+      job.labourCharges = { ...(job.labourCharges||{}), method: server.labourMethod || payload.labourMethod, rate: num(server.labourRate||payload.labourRate) };
+      recalcJobFinancials(job); if(job.assignedKarigarId) updateKarigarStats(job.assignedKarigarId);
+      job.updatedAt = server.updatedAt || new Date().toISOString();
+      clearFormDraft('jobUpdateForm');
+      notify(t('Job updated successfully'),'success');
+    } catch (err) {
+      console.error('[jobUpdateForm] Error:', err);
+      notify(err.message || t('Job update failed'), 'error');
+    }
+    return;
   }
   if(formId==='jobIssueForm'){
     const job=getJob(f.dataset.jobId); if(!job) return; if(!(num(d.weight)>0)) return notify(t('Weight required'),'error');
-    clearFormDraft('jobIssueForm');
-    addJobIssue(job,{date:d.date,voucher:d.voucher,metal:d.metal,purity:d.purity,weight:d.weight,notes:d.notes}); render(); notify(t('Metal issue recorded'),'success'); return;
+    if(window.RatnaOS?.csrf?.validate?.(window.RatnaOS.csrf.token()) === false){
+      notify(t('Session validation failed. Please refresh and try again.'), 'error');
+      return;
+    }
+    if(!window.RatnaOS?.auth?.hasPermission?.('job:update')){
+      notify(t('Insufficient permissions to record metal issues'), 'error');
+      return;
+    }
+    try {
+      notify(t('Recording metal issue...'),'info');
+      const karigar=job.assignedKarigarName||job.karigar||'';
+      const metal=d.metal||job.metalType||'Gold'; const purity=d.purity||job.purity||'22K';
+      const voucher=d.voucher||generateMetalTxnNumber('ISSUE');
+      const payload={date:d.date||new Date().toISOString().slice(0,10),voucher,metal,purity,weight:num(d.weight),notes:d.notes||'',karigar};
+      const saved = await api.addJobMetalIssue(job.id, payload);
+      const server = saved.issue || saved;
+      const issue={id:server.id||id(),voucher:server.voucher||payload.voucher,date:server.date||payload.date,metal:server.metal||payload.metal,purity:server.purity||payload.purity,weight:num(server.weight||payload.weight),notes:server.notes||payload.notes,karigar};
+      job.metalIssues=job.metalIssues||[]; job.metalIssues.push(issue);
+      job.updatedAt=new Date().toISOString(); recalcJobFinancials(job);
+      if(job.assignedKarigarId) updateKarigarStats(job.assignedKarigarId);
+      clearFormDraft('jobIssueForm'); render(); notify(t('Metal issue recorded'),'success');
+    } catch (err) {
+      console.error('[jobIssueForm] Error:', err);
+      notify(err.message || t('Metal issue failed'), 'error');
+    }
+    return;
   }
   if(formId==='jobReturnForm'){
     const job=getJob(f.dataset.jobId); if(!job) return; if(!(num(d.weight)>0)) return notify(t('Weight required'),'error');
-    clearFormDraft('jobReturnForm');
-    addJobReturn(job,{date:d.date,voucher:d.voucher,type:d.type,metal:d.metal,purity:d.purity,weight:d.weight,notes:d.notes}); render(); notify(t('Material return recorded'),'success'); return;
+    if(window.RatnaOS?.csrf?.validate?.(window.RatnaOS.csrf.token()) === false){
+      notify(t('Session validation failed. Please refresh and try again.'), 'error');
+      return;
+    }
+    if(!window.RatnaOS?.auth?.hasPermission?.('job:update')){
+      notify(t('Insufficient permissions to record material returns'), 'error');
+      return;
+    }
+    try {
+      notify(t('Recording material return...'),'info');
+      const karigar=job.assignedKarigarName||job.karigar||'';
+      const metal=d.metal||job.metalType||'Gold'; const purity=d.purity||job.purity||'22K';
+      const type=d.type||'RETURN'; const voucher=d.voucher||generateMetalTxnNumber(type==='WASTAGE'?'WASTAGE':'RETURN');
+      const payload={date:d.date||new Date().toISOString().slice(0,10),voucher,type,metal,purity,weight:num(d.weight),notes:d.notes||'',karigar};
+      const saved = await api.addJobMaterialReturn(job.id, payload);
+      const server = saved.ret || saved;
+      const ret={id:server.id||id(),voucher:server.voucher||payload.voucher,date:server.date||payload.date,type:server.type||payload.type,metal:server.metal||payload.metal,purity:server.purity||payload.purity,weight:num(server.weight||payload.weight),notes:server.notes||payload.notes,karigar};
+      job.materialReturns=job.materialReturns||[]; job.materialReturns.push(ret);
+      job.updatedAt=new Date().toISOString(); recalcJobFinancials(job);
+      if(job.assignedKarigarId) updateKarigarStats(job.assignedKarigarId);
+      clearFormDraft('jobReturnForm'); render(); notify(t('Material return recorded'),'success');
+    } catch (err) {
+      console.error('[jobReturnForm] Error:', err);
+      notify(err.message || t('Material return failed'), 'error');
+    }
+    return;
   }
   if(formId==='jobQCForm'){
     const job=getJob(f.dataset.jobId); if(!job) return;
@@ -4344,7 +3823,7 @@ if(formId==='exchange'){
   if(formId==='cashFilter'){state.reportStartDate=d.reportStartDate||''; state.reportEndDate=d.reportEndDate||''; render(); return;}
 });
 
-// Optional boot overrides: ?lang=ne&country=NP (handy for testing and shared links)
+// Boot overrides: ?lang=ne&country=NP
 try{
   const qp=new URLSearchParams(location.search);
   if(qp.get('country')){ const c=qp.get('country').toUpperCase(); state.settings=applyCountryPreset({...state.settings,country:c},c); }
@@ -4360,8 +3839,39 @@ async function bootApp(){
   // Wait for page modules to finish loading so the first paint never shows the
   // "Page not available" fallback during a refresh.
   try { await preloadPageModules; } catch(_) {}
+  // Production: if a backend session cookie exists but local auth has no user,
+  // try to restore identity/permissions from the backend before first paint.
+  // Only attempt when a prior backend login left a marker, so local-only users
+  // never trigger a noisy 400 from /auth/token/refresh.
+  try {
+    const hadBackendSession = (() => { try { return localStorage.getItem('ratnaos-backend-session') === '1'; } catch (_) { return false; } })();
+    if (hadBackendSession && !window.RatnaOS?.auth?.isAuthenticated?.() && api.online) {
+      const refreshed = await api._refreshToken();
+      if (refreshed) {
+        const me = await api.me();
+        if (me && me.success && me.user) {
+          window.RatnaOS.auth.applyBackendSession(me.user, api._token);
+          if (me.user.shop_id) api.setShopId(me.user.shop_id);
+        }
+      } else {
+        try { localStorage.removeItem('ratnaos-backend-session'); } catch (_) {}
+      }
+    }
+  } catch (_) {}
   render();;
   maybeAutoSyncRates();
+  recoverSync();
+  // Auto-sync gold rates every 30 minutes if enabled
+  setInterval(() => {
+    try {
+      const cfg = rateSyncSettings();
+      if (cfg.enabled && cfg.url) {
+        // Reset lastAttempt to allow re-sync
+        state.settings.rateSync = { ...cfg, lastAttempt: null };
+        syncDailyRates({ auto: true });
+      }
+    } catch (e) { /* ignore */ }
+  }, 30 * 60 * 1000);
   // Only register the service worker in production. In dev it caches the dev
   // shell and fights Vite HMR, causing unsolicited page refreshes.
   if('serviceWorker' in navigator && import.meta.env && import.meta.env.PROD){

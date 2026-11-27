@@ -118,7 +118,7 @@ export const COUNTRIES = {
     dial: '+60', fiscalYearStart: 'January', invoicePrefix: 'INV'
   },
   LK: {
-    name: 'Sri Lanka', currency: 'LKR', locale: 'en-LK', taxLabel: 'VAT', taxRate: 15,
+    name: 'Sri Lanka', currency: 'LKR', locale: 'en-LK', taxLabel: 'VAT', taxRate: 18,
     taxInclusive: true, weightUnit: 'gram', dateFormat: 'DD/MM/YYYY',
     dial: '+94', fiscalYearStart: 'January', invoicePrefix: 'INV'
   },

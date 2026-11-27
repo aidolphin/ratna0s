@@ -86,15 +86,22 @@ test('sale posts revenue, VAT, COGS and receivable correctly', () => {
   const lines = state.accounting.lines.filter(l => l.journalId === r.journal.id);
   const total = lines.reduce((sum, l) => sum + l.debit, 0);
   assert.equal(total, lines.reduce((sum, l) => sum + l.credit, 0));
-  // Recalculated total: basePrice 10000 * qty 1 = 10000 NPR subtotal, inclusive 13% VAT
-  // totalMinor = round(1000000 / 1.13) = 884956; taxMinor = 115044; revenue = 769912
-  assert.equal(total, 884956 + 400000);
+  // Tax-inclusive: total paid = subtotal = 1,000,000 minor units
+  // taxMinor = round(1,000,000 - 1,000,000/1.13) = 115,044
+  // revenue = 1,000,000 - 115,044 = 884,956
+  // Cash paid: 5,000 NPR = 500,000 minor; unpaid = 500,000 to receivable
+  // COGS: 4,000 NPR = 400,000 minor
+  assert.equal(total, 1000000 + 400000); // cash/receivable + COGS
+  const cash = lines.filter(l => l.account === '1000').reduce((s, l) => s + l.debit, 0);
+  assert.equal(cash, 500000);
   const ar = lines.filter(l => l.account === '1100').reduce((s, l) => s + l.debit, 0);
-  assert.equal(ar, 384956);
+  assert.equal(ar, 500000);
+  const cogs = lines.filter(l => l.account === '5000').reduce((s, l) => s + l.debit, 0);
+  assert.equal(cogs, 400000);
   const vat = lines.filter(l => l.account === '2100').reduce((s, l) => s + l.credit, 0);
   assert.equal(vat, 115044);
   const revenue = lines.filter(l => l.account === '4000').reduce((s, l) => s + l.credit, 0);
-  assert.equal(revenue, 769912);
+  assert.equal(revenue, 884956);
 });
 
 test('expense and supplier payment keep the ledger balanced', () => {
@@ -314,7 +321,7 @@ test('backfill reports errors for invalid transactions instead of silently succe
     ] }
   });
   const result = backfill(state);
-  assert.equal(result.posted, 2);
+  assert.equal(result.posted, 2); // sale + t-good; t-bad (value=0) silently skipped
   assert.equal(result.skipped, 0);
   const tb = trialBalance(state);
   assert.equal(tb.balanced, true);

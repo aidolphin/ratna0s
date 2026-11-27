@@ -1,4 +1,4 @@
-import { state, money, num, t, icon, input, select, textarea, rows, card, esc, fmtDate, PAGE_TITLES, PAYMENT_METHODS, JOB_STAGES } from '../src.js';
+import { state, money, num, t, icon, input, select, textarea, rows, card, esc, fmtDate, PAGE_TITLES, PAYMENT_METHODS, JOB_STAGES, api } from '../src.js';
 
 function settingsGeneral() {
   return `
@@ -17,42 +17,46 @@ function settingsRates() {
 }
 
 function settingsUsers() {
-  const users = window.RatnaOS?.auth?.listUsers?.() || state.users || [];
-  const currentUsername = window.RatnaOS?.auth?.getCurrentUser?.()?.username || state.currentUserId;
+  const users = state.users || [];
+  const currentUser = window.RatnaOS?.auth?.getCurrentUser?.();
+  const currentUsername = currentUser?.username || state.currentUserId;
+  const currentUserId = currentUser?.id;
+  const shopId = api?.shopId || 'shop_default';
+  const roleOptions = (window.RatnaOS?.auth?.roles || ['admin','manager','sales','production','accountant','viewer']);
   const userRows = users.map(u => {
-    const activeBadge = u.active ? '<span class="badge badge-completed">' + t('Active') + '</span>' : '<span class="badge badge-warn">' + t('Inactive') + '</span>';
-    const toggleBtn = u.id !== currentUsername ? '<button class="btn btn-sm btn-outline" data-user-toggle="' + esc(u.id) + '">' + (u.active ? t('Deactivate') : t('Activate')) + '</button>' : '';
-    return '<tr><td>' + esc(u.name) + '</td><td>' + esc(u.email) + '</td><td>' + t(u.role) + '</td><td>' + activeBadge + '</td><td class="mono">' + (u.lastLogin ? fmtDate(u.lastLogin) : '-') + '</td><td>' + toggleBtn + '</td></tr>';
+    const activeBadge = u.active !== false ? '<span class="badge badge-completed">' + t('Active') + '</span>' : '<span class="badge badge-warn">' + t('Inactive') + '</span>';
+    const canToggle = u.id !== currentUserId;
+    const toggleBtn = canToggle ? '<button class="btn btn-sm btn-outline" data-user-toggle="' + esc(u.id) + '" data-user-shop="' + esc(shopId) + '">' + (u.active !== false ? t('Deactivate') : t('Activate')) + '</button>' : '';
+    const roleSelect = canToggle ? '<select class="field-select field-sm" data-user-role="' + esc(u.id) + '" data-user-shop="' + esc(shopId) + '">' + roleOptions.map(r => '<option value="' + r + '"' + (u.role === r ? ' selected' : '') + '>' + t(r) + '</option>').join('') + '</select>' : '<span class="mono">' + t(u.role) + '</span>';
+    return '<tr><td>' + esc(u.name) + '</td><td>' + esc(u.email) + '</td><td>' + roleSelect + '</td><td>' + activeBadge + '</td><td class="mono">' + (u.lastLogin ? fmtDate(u.lastLogin) : '-') + '</td><td>' + toggleBtn + '</td></tr>';
   }).join('');
   const emptyUserRow = '<tr><td colspan="6" class="align-center">' + t('No users') + '</td></tr>';
 
-  const permRows = [
-    ['users.manage', true, true, false, false, false, false],
-    ['inventory.manage', true, true, true, false, false, true],
-    ['pos.access', true, true, true, false, false, true],
-    ['production.manage', true, true, false, false, true, true],
-    ['financial.view', true, true, false, true, false, true],
-    ['financial.manage', true, true, false, true, false, false],
-    ['reports.view', true, true, true, true, false, true],
-    ['settings.manage', true, false, false, false, false, false],
-    ['karigar.manage', true, true, false, false, false, false],
-    ['metal.manage', true, true, false, false, true, false],
-  ].map(([p, a, m, s, ac, k, v]) => 
-    '<tr><td><code class="mono">' + esc(p) + '</code></td>' + [a,m,s,ac,k,v].map(x => '<td class="align-center">' + (x ? icon('check', 16) : icon('x', 16)) + '</td>').join('') + '</tr>'
+  const permMap = window.RatnaOS?.auth?.permissionMap || {};
+  const permRoleOrder = ['admin', 'manager', 'sales', 'production', 'accountant', 'viewer'];
+  const permRows = Object.keys(permMap).map(p =>
+    '<tr><td><code class="mono">' + esc(p) + '</code></td>' +
+    permRoleOrder.map(r => '<td class="align-center">' + ((permMap[p] || []).includes(r) ? icon('check', 16) : icon('x', 16)) + '</td>').join('') +
+    '</tr>'
   ).join('');
+
+  const loading = !state.usersLoaded ? '<div class="align-center" style="padding:24px">' + t('Loading users...') + '</div>' : '';
 
   return `
 <div class="page-header"><div class="page-header-top"><div><h1 class="page-title">${PAGE_TITLES.settings[0]} - ${t('Users & Roles')}</h1><p class="page-subtitle">${PAGE_TITLES.settings[1]}</p></div><div class="page-header-actions">
   <button class="btn btn-champagne" data-tab="settings" data-action="newUser">${t('Add User')}</button>
 </div></div></div>
+${loading}
 <div class="card"><div class="card-header"><h2 class="card-title">${t('System Users')}</h2></div><div class="card-body" style="padding:0">${rows([t('Name'), t('Email'), t('Role'), t('Status'), t('Last Login'), t('Actions')], userRows || emptyUserRow)}</div></div>
-<div class="card"><div class="card-header"><h2 class="card-title">${t('Role Permissions')}</h2></div><div class="card-body" style="padding:0">${rows([t('Permission'), t('Admin'), t('Manager'), t('Sales'), t('Accountant'), t('Karigar'), t('Viewer')], permRows)}</div></div>`;
+<div class="card"><div class="card-header"><h2 class="card-title">${t('Role Permissions')}</h2></div><div class="card-body" style="padding:0">${rows([t('Permission'), t('Admin'), t('Manager'), t('Sales'), t('Production'), t('Accountant'), t('Viewer')], permRows)}</div></div>`;
 }
 
 function settingsUsersNew() {
+  const shopId = api?.shopId || 'shop_default';
+  const roleOptions = (window.RatnaOS?.auth?.roles || ['admin','manager','sales','production','accountant','viewer']);
   return `
 <div class="page-header"><div class="page-header-top"><div><h1 class="page-title">${PAGE_TITLES.settings[0]} - ${t('Add User')}</h1><p class="page-subtitle">${PAGE_TITLES.settings[1]}</p></div></div></div>
-<div class="card"><div class="card-header"><h2 class="card-title">${t('New User')}</h2></div><div class="card-body"><form id="userForm" class="form">${input('name', t('Full Name *'))}${input('email', t('Email *'), 'email')}${input('password', t('Password *'), 'password')}${select('role', t('Role *'), ['admin', 'manager', 'sales', 'accountant', 'karigar', 'viewer'].map(r => ({ value: r, label: t(r) })))}${input('phone', t('Phone'), 'tel')}${textarea('notes', t('Notes'))}<div class="field-full"><button class="btn btn-champagne" type="submit">${t('Create User')}</button></div></form></div></div>`;
+<div class="card"><div class="card-header"><h2 class="card-title">${t('New User')}</h2></div><div class="card-body"><form id="userForm" class="form"><input type="hidden" name="shopId" value="${esc(shopId)}">${input('name', t('Full Name *'))}${input('username', t('Username *'))}${input('email', t('Email *'), 'email')}${input('password', t('Password *'), 'password')}${select('role', t('Role *'), roleOptions.map(r => ({ value: r, label: t(r) })))}${input('phone', t('Phone'), 'tel')}${textarea('notes', t('Notes'))}<div class="field-full"><button class="btn btn-champagne" type="submit">${t('Create User')}</button> <button class="btn btn-ghost" type="button" data-tab="settings" data-action="users">${t('Cancel')}</button></div></form></div></div>`;
 }
 
 function settingsBackup() {
@@ -92,7 +96,7 @@ function settingsAdvanced() {
 <div class="page-header"><div class="page-header-top"><div><h1 class="page-title">${PAGE_TITLES.settings[0]} - ${t('Advanced')}</h1><p class="page-subtitle">${PAGE_TITLES.settings[1]}</p></div></div></div>
 <div class="card"><div class="card-header"><h2 class="card-title">${t('System Configuration')}</h2></div><div class="card-body"><form id="settingsAdvanced" class="form">${select('maintenanceMode', t('Maintenance Mode'), [{value:'true',label:t('Enabled')},{value:'false',label:t('Disabled')}], state.settings.maintenanceMode ? 'true' : 'false')}${input('sessionTimeout', t('Session Timeout (minutes)'), 'number', state.settings.sessionTimeout, 'min="5" max="1440"')}${input('maxLoginAttempts', t('Max Login Attempts'), 'number', state.settings.maxLoginAttempts, 'min="1" max="20"')}${input('lockoutDuration', t('Lockout Duration (minutes)'), 'number', state.settings.lockoutDuration, 'min="1" max="1440"')}${select('require2FA', t('Require 2FA for Admins'), [{value:'true',label:t('Yes')},{value:'false',label:t('No')}], state.settings.require2FA ? 'true' : 'false')}${select('auditRetention', t('Audit Log Retention (days)'), ['90', '180', '365', '730'].map(d => ({ value: d, label: d })), state.settings.auditRetention || '365')}<div class="field-full"><button class="btn btn-champagne" type="submit">${t('Save Advanced Settings')}</button></div></form></div></div>
 <div class="card"><div class="card-header"><h2 class="card-title">${t('Integration Settings')}</h2></div><div class="card-body"><form id="settingsIntegration" class="form">${input('smsProvider', t('SMS Provider'), 'text', state.settings.smsProvider)}${input('smsApiKey', t('SMS API Key'), 'password', state.settings.smsApiKey)}${input('emailProvider', t('Email Provider'), 'text', state.settings.emailProvider)}${input('emailApiKey', t('Email API Key'), 'password', state.settings.emailApiKey)}${input('webhookUrl', t('Webhook URL'), 'url', state.settings.webhookUrl)}${input('webhookSecret', t('Webhook Secret'), 'password', state.settings.webhookSecret)}<div class="field-full"><button class="btn btn-champagne" type="submit">${t('Save Integration Settings')}</button></div></form></div></div>
-<div class="card"><div class="card-header"><h2 class="card-title">${t('Danger Zone')}</h2></div><div class="card-body"><div style="display:flex;gap:12px;flex-wrap:wrap"><button class="btn btn-danger" data-action="clearCache">${t('Clear All Cache')}</button><button class="btn btn-danger" data-action="reindexSearch">${t('Reindex Search')}</button><button class="btn btn-danger" data-action="resetDemoData" style="margin-left:auto">${t('Reset to Demo Data')}</button></div><p class="note note-caution" style="margin-top:12px">${t('These actions are irreversible. Use with caution.')}</p></div></div>`;
+<div class="card"><div class="card-header"><h2 class="card-title">${t('Danger Zone')}</h2></div><div class="card-body"><div style="display:flex;gap:12px;flex-wrap:wrap"><button class="btn btn-danger" data-action="clearCache">${t('Clear All Cache')}</button><button class="btn btn-danger" data-action="reindexSearch">${t('Reindex Search')}</button></div><p class="note note-caution" style="margin-top:12px">${t('These actions are irreversible. Use with caution.')}</p></div></div>`;
 }
 
 function settingsTabs() {

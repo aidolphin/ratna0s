@@ -1,5 +1,6 @@
 import crypto from 'crypto';
 import jwt from 'jsonwebtoken';
+import { loadJwtSecret } from '../config/secrets.js';
 import { 
   createSession, 
   revokeToken, 
@@ -16,7 +17,12 @@ import {
   DEFAULT_MAX_SESSIONS_PER_USER
 } from './sessionManager.js';
 
-const JWT_SECRET = process.env.JWT_SECRET || 'change-me-in-production';
+// Resolve the JWT secret lazily so dotenv has loaded (dotenv.config() runs in
+// index.js before the server begins serving requests). loadJwtSecret throws for
+// missing/weak secrets, and index.js validates at startup via validateSecrets().
+function getJwtSecret() {
+  return loadJwtSecret();
+}
 const JWT_ALGORITHM = 'HS256';
 
 const TOKEN_TYPES = {
@@ -36,14 +42,15 @@ function hashToken(token) {
 function generateAccessToken(user, tokenId, sessionId) {
   return jwt.sign(
     { 
-      sub: user.username, 
+      sub: user.username,
+      shop_id: user.shop_id,
       role: user.role, 
       name: user.name,
       jti: tokenId,
       sid: sessionId,
       type: TOKEN_TYPES.ACCESS
     },
-    JWT_SECRET,
+    getJwtSecret(),
     { 
       algorithm: JWT_ALGORITHM,
       expiresIn: `${ACCESS_TOKEN_TTL}s`
@@ -61,7 +68,7 @@ function generateRefreshToken(user, tokenId, sessionId) {
       sid: sessionId,
       type: TOKEN_TYPES.REFRESH
     },
-    JWT_SECRET,
+    getJwtSecret(),
     { 
       algorithm: JWT_ALGORITHM,
       expiresIn: `${REFRESH_TOKEN_TTL}s`
@@ -88,7 +95,7 @@ function generateStepUpToken(user, tokenId, sessionId, operation) {
       type: TOKEN_TYPES.STEP_UP,
       operation
     },
-    JWT_SECRET,
+    getJwtSecret(),
     { 
       algorithm: JWT_ALGORITHM,
       expiresIn: '5m'
@@ -98,7 +105,7 @@ function generateStepUpToken(user, tokenId, sessionId, operation) {
 
 function verifyToken(token, expectedType = null) {
   try {
-    const decoded = jwt.verify(token, JWT_SECRET, { algorithms: [JWT_ALGORITHM] });
+    const decoded = jwt.verify(token, getJwtSecret(), { algorithms: [JWT_ALGORITHM] });
     
     if (expectedType && decoded.type !== expectedType) {
       return { valid: false, error: 'Invalid token type' };
@@ -147,7 +154,7 @@ async function rotateTokens(user, oldTokenId, oldSessionId, metadata = {}) {
 async function refreshAccessToken(refreshToken, user, metadata = {}) {
   let decoded;
   try {
-    decoded = jwt.verify(refreshToken, JWT_SECRET, { algorithms: [JWT_ALGORITHM] });
+    decoded = jwt.verify(refreshToken, getJwtSecret(), { algorithms: [JWT_ALGORITHM] });
   } catch (err) {
     if (err.name === 'TokenExpiredError') {
       return { success: false, error: 'Refresh token expired', expired: true };
@@ -265,7 +272,6 @@ export {
   generateTokenId,
   hashToken,
   TOKEN_TYPES,
-  JWT_SECRET,
   JWT_ALGORITHM,
   ACCESS_TOKEN_TTL,
   REFRESH_TOKEN_TTL,

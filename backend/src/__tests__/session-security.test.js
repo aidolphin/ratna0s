@@ -3,7 +3,16 @@ import assert from 'node:assert/strict';
 import express from 'express';
 import request from 'supertest';
 import crypto from 'crypto';
-import bcrypt from 'bcryptjs';
+import argon2 from 'argon2';
+
+const SESSION_TEST_PASSWORD_HASH = await argon2.hash('password123', {
+  type: argon2.argon2id,
+  memoryCost: 65536,
+  timeCost: 3,
+  parallelism: 4,
+  hashLength: 32,
+  saltLength: 16,
+});
 
 function createTestApp() {
   const app = express();
@@ -21,7 +30,7 @@ function createTestApp() {
   const userSessions = new Map();
 
   const testPassword = 'password123';
-  const testPasswordHash = bcrypt.hashSync(testPassword, 12);
+  const testPasswordHash = SESSION_TEST_PASSWORD_HASH;
 
   const defaultUser = {
     username: 'testuser',
@@ -302,7 +311,7 @@ function createTestApp() {
       return res.status(401).json({ error: 'Unauthorized', message: 'Invalid credentials' });
     }
 
-    const validPassword = await bcrypt.compare(password, user.passwordHash);
+    const validPassword = await argon2.verify(user.passwordHash, password);
     if (!validPassword) {
       return res.status(401).json({ error: 'Unauthorized', message: 'Invalid credentials' });
     }
@@ -478,7 +487,7 @@ function createTestApp() {
       return res.status(404).json({ error: 'Not Found', message: 'User not found' });
     }
 
-    const validPassword = await bcrypt.compare(password, user.passwordHash);
+    const validPassword = await argon2.verify(user.passwordHash, password);
     if (!validPassword) {
       return res.status(401).json({ error: 'Unauthorized', message: 'Invalid password' });
     }
