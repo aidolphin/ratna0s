@@ -33,7 +33,7 @@ function verifyTOTP(secret, code, window = 1) {
   const timeStep = 30;
   const currentTime = Math.floor(Date.now() / 1000);
   for (let offset = -window; offset <= window; offset++) {
-    const counter = Math.floor((currentTime + offset) / timeStep);
+    let counter = Math.floor((currentTime + offset) / timeStep);
     const counterBuf = new Uint8Array(8);
     for (let i = 7; i >= 0; i--) {
       counterBuf[i] = counter & 0xff;
